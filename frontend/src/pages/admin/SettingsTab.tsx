@@ -17,7 +17,14 @@ import Stack from '@/elements/layout/Stack.tsx';
 import Text from '@/elements/typography/Text.tsx';
 import { useAdminCan } from '@/plugins/usePermissions.ts';
 import { useToast } from '@/providers/ToastProvider.tsx';
-import { type ConnectionTest, type ExtensionSettings, getSettings, testConnection, updateSettings } from '../../api.ts';
+import {
+  type ConnectionTest,
+  DOMAIN_REGEX,
+  type ExtensionSettings,
+  getSettings,
+  testConnection,
+  updateSettings,
+} from '../../api.ts';
 import { useExtTranslations } from '../../translations.ts';
 
 function Section({ title, children }: { title: string; children: ReactNode }) {
@@ -30,14 +37,50 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 
 export const adminSettingsQueryKey = ['dev.caloptreyx.reverseproxy', 'admin', 'settings'] as const;
 
+type NumericSettingKey =
+  | 'requestTimeoutSeconds'
+  | 'dnsPropagationSeconds'
+  | 'certificateWarningDays'
+  | 'defaultLimit'
+  | 'syncIntervalSeconds';
+
+type SettingsForm = Omit<ExtensionSettings, NumericSettingKey> & Record<NumericSettingKey, number | ''>;
+
+function clampNumber(value: number | '', fallback: number, min: number, max?: number): number {
+  const num = value === '' || !Number.isFinite(value) ? fallback : Math.trunc(value);
+  const low = Math.max(min, num);
+  return max !== undefined ? Math.min(max, low) : low;
+}
+
+function normalizeSettings(form: SettingsForm): ExtensionSettings {
+  return {
+    ...form,
+    requestTimeoutSeconds: clampNumber(form.requestTimeoutSeconds, 30, 5, 300),
+    dnsPropagationSeconds: clampNumber(form.dnsPropagationSeconds, 30, 0, 600),
+    certificateWarningDays: clampNumber(form.certificateWarningDays, 14, 1, 60),
+    defaultLimit: clampNumber(form.defaultLimit, 0, 0),
+    syncIntervalSeconds: clampNumber(form.syncIntervalSeconds, 600, 30, 86400),
+  };
+}
+
 function invalidRegexes(patterns: string[]): string[] {
   return patterns.filter((pattern) => {
+    // Strip Rust inline flag groups like (?i) or (?i:...) that JS RegExp does not
+    // accept, so valid Rust regexes are never blocked client-side.
+    const jsCompatible = pattern.replace(/\(\?[imsuxU-]+:/g, '(?:').replace(/\(\?[imsuxU-]+\)/g, '');
     try {
-      new RegExp(pattern);
+      new RegExp(jsCompatible);
       return false;
     } catch {
       return true;
     }
+  });
+}
+
+function invalidSuffixes(suffixes: string[]): string[] {
+  return suffixes.filter((suffix) => {
+    const normalized = suffix.trim().toLowerCase().replace(/^\*\./, '').replace(/^\.+/, '').replace(/\.+$/, '');
+    return !DOMAIN_REGEX.test(normalized);
   });
 }
 
@@ -52,7 +95,7 @@ export default function SettingsTab() {
     queryFn: () => getSettings(),
   });
 
-  const [settings, setSettings] = useState<ExtensionSettings | null>(null);
+  const [settings, setSettings] = useState<SettingsForm | null>(null);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<ConnectionTest | null>(null);
@@ -64,6 +107,10 @@ export default function SettingsTab() {
   }, [data]);
 
   const invalidPatterns = useMemo(() => invalidRegexes(settings?.blockedPatterns ?? []), [settings?.blockedPatterns]);
+  const invalidSuffixList = useMemo(
+    () => invalidSuffixes(settings?.allowedSuffixes ?? []),
+    [settings?.allowedSuffixes],
+  );
 
   if (isLoading) {
     return (
@@ -77,13 +124,16 @@ export default function SettingsTab() {
     return <Alert color='red'>{error ? httpErrorToHuman(error) : null}</Alert>;
   }
 
-  const update = (patch: Partial<ExtensionSettings>) => setSettings({ ...settings, ...patch });
+  const update = (patch: Partial<SettingsForm>) => setSettings({ ...settings, ...patch });
+  const hasValidationErrors = invalidPatterns.length > 0 || invalidSuffixList.length > 0;
 
   const doSave = async () => {
-    if (invalidPatterns.length > 0) return;
+    if (hasValidationErrors) return;
+    const normalized = normalizeSettings(settings);
+    setSettings(normalized);
     setSaving(true);
     try {
-      await updateSettings({ ...settings, npmSecret: settings.npmSecret || undefined });
+      await updateSettings({ ...normalized, npmSecret: normalized.npmSecret || undefined });
       addToast(tExt('pages.admin.settings.saved', {}), 'success');
       queryClient.invalidateQueries({ queryKey: adminSettingsQueryKey });
     } catch (msg) {
@@ -93,6 +143,7 @@ export default function SettingsTab() {
   };
 
   const doTest = async () => {
+    const timeout = clampNumber(settings.requestTimeoutSeconds, 30, 5, 300);
     setTesting(true);
     setTestResult(null);
     try {
@@ -101,7 +152,7 @@ export default function SettingsTab() {
           npmUrl: settings.npmUrl,
           npmIdentity: settings.npmIdentity,
           npmSecret: settings.npmSecret,
-          requestTimeoutSeconds: settings.requestTimeoutSeconds,
+          requestTimeoutSeconds: timeout,
           npmAcceptInvalidCerts: settings.npmAcceptInvalidCerts,
         }),
       );
@@ -157,7 +208,9 @@ export default function SettingsTab() {
             label={tExt('pages.admin.connection.timeout', {})}
             description={tExt('pages.admin.connection.timeoutDescription', {})}
             value={settings.requestTimeoutSeconds}
-            onChange={(value) => update({ requestTimeoutSeconds: Math.min(300, Math.max(5, Number(value) || 30)) })}
+            onChange={(value) => update({ requestTimeoutSeconds: value === '' ? '' : Number(value) })}
+            onBlur={() => update({ requestTimeoutSeconds: clampNumber(settings.requestTimeoutSeconds, 30, 5, 300) })}
+            clampBehavior='blur'
             min={5}
             max={300}
             disabled={!canManage}
@@ -213,7 +266,9 @@ export default function SettingsTab() {
             label={tExt('pages.admin.settings.dnsPropagationSeconds', {})}
             description={tExt('pages.admin.settings.dnsPropagationSecondsDescription', {})}
             value={settings.dnsPropagationSeconds}
-            onChange={(value) => update({ dnsPropagationSeconds: Math.min(600, Math.max(0, Number(value) || 0)) })}
+            onChange={(value) => update({ dnsPropagationSeconds: value === '' ? '' : Number(value) })}
+            onBlur={() => update({ dnsPropagationSeconds: clampNumber(settings.dnsPropagationSeconds, 30, 0, 600) })}
+            clampBehavior='blur'
             min={0}
             max={600}
             disabled={!canManage}
@@ -223,7 +278,9 @@ export default function SettingsTab() {
             label={tExt('pages.admin.settings.certificateWarningDays', {})}
             description={tExt('pages.admin.settings.certificateWarningDaysDescription', {})}
             value={settings.certificateWarningDays}
-            onChange={(value) => update({ certificateWarningDays: Math.min(60, Math.max(1, Number(value) || 14)) })}
+            onChange={(value) => update({ certificateWarningDays: value === '' ? '' : Number(value) })}
+            onBlur={() => update({ certificateWarningDays: clampNumber(settings.certificateWarningDays, 14, 1, 60) })}
+            clampBehavior='blur'
             min={1}
             max={60}
             disabled={!canManage}
@@ -239,26 +296,41 @@ export default function SettingsTab() {
       </Section>
 
       <Section title={tExt('pages.admin.settings.domainsTitle', {})}>
-        <TagsInput
-          label={tExt('pages.admin.settings.allowedSuffixes', {})}
-          description={tExt('pages.admin.settings.allowedSuffixesDescription', {})}
-          placeholder='example.com'
-          value={settings.allowedSuffixes}
-          onChange={(allowedSuffixes) => update({ allowedSuffixes })}
-        />
-        <TagsInput
-          label={tExt('pages.admin.settings.blockedPatterns', {})}
-          description={tExt('pages.admin.settings.blockedPatternsDescription', {})}
-          placeholder='^admin\.'
-          value={settings.blockedPatterns}
-          onChange={(blockedPatterns) => update({ blockedPatterns })}
-          invalidTags={invalidPatterns}
-          error={
-            invalidPatterns.length > 0
-              ? tExt('pages.admin.settings.invalidPattern', { pattern: invalidPatterns[0] })
-              : undefined
-          }
-        />
+        <fieldset
+          disabled={!canManage}
+          className={canManage ? 'border-0 p-0 m-0 min-w-0' : 'border-0 p-0 m-0 min-w-0 opacity-60 pointer-events-none'}
+        >
+          <Stack gap='md'>
+            <TagsInput
+              label={tExt('pages.admin.settings.allowedSuffixes', {})}
+              description={tExt('pages.admin.settings.allowedSuffixesDescription', {})}
+              placeholder='example.com'
+              value={settings.allowedSuffixes}
+              allowReordering={canManage}
+              onChange={(allowedSuffixes) => canManage && update({ allowedSuffixes })}
+              invalidTags={invalidSuffixList}
+              error={
+                invalidSuffixList.length > 0
+                  ? tExt('pages.admin.settings.invalidSuffix', { suffix: invalidSuffixList[0] })
+                  : undefined
+              }
+            />
+            <TagsInput
+              label={tExt('pages.admin.settings.blockedPatterns', {})}
+              description={tExt('pages.admin.settings.blockedPatternsDescription', {})}
+              placeholder='^admin\.'
+              value={settings.blockedPatterns}
+              allowReordering={canManage}
+              onChange={(blockedPatterns) => canManage && update({ blockedPatterns })}
+              invalidTags={invalidPatterns}
+              error={
+                invalidPatterns.length > 0
+                  ? tExt('pages.admin.settings.invalidPattern', { pattern: invalidPatterns[0] })
+                  : undefined
+              }
+            />
+          </Stack>
+        </fieldset>
       </Section>
 
       <Section title={tExt('pages.admin.settings.permissionsTitle', {})}>
@@ -291,7 +363,9 @@ export default function SettingsTab() {
           label={tExt('pages.admin.settings.defaultLimit', {})}
           description={tExt('pages.admin.settings.defaultLimitDescription', {})}
           value={settings.defaultLimit}
-          onChange={(value) => update({ defaultLimit: Number(value) || 0 })}
+          onChange={(value) => update({ defaultLimit: value === '' ? '' : Number(value) })}
+          onBlur={() => update({ defaultLimit: clampNumber(settings.defaultLimit, 0, 0) })}
+          clampBehavior='blur'
           min={0}
           disabled={!canManage}
         />
@@ -331,7 +405,9 @@ export default function SettingsTab() {
           label={tExt('pages.admin.settings.syncIntervalSeconds', {})}
           description={tExt('pages.admin.settings.syncIntervalSecondsDescription', {})}
           value={settings.syncIntervalSeconds}
-          onChange={(value) => update({ syncIntervalSeconds: Math.min(86400, Math.max(30, Number(value) || 600)) })}
+          onChange={(value) => update({ syncIntervalSeconds: value === '' ? '' : Number(value) })}
+          onBlur={() => update({ syncIntervalSeconds: clampNumber(settings.syncIntervalSeconds, 600, 30, 86400) })}
+          clampBehavior='blur'
           min={30}
           max={86400}
           disabled={!canManage || !settings.syncEnabled}
@@ -340,7 +416,7 @@ export default function SettingsTab() {
 
       <Group justify='flex-end'>
         <AdminCan action='proxies.manage' cantSave>
-          <Button onClick={doSave} loading={saving} disabled={invalidPatterns.length > 0}>
+          <Button onClick={doSave} loading={saving} disabled={hasValidationErrors}>
             {tExt('pages.admin.settings.save', {})}
           </Button>
         </AdminCan>

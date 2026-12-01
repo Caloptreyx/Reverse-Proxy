@@ -38,29 +38,54 @@ class CaloptreyxReverseProxyExtension extends Extension {
     );
 
     ctx.extensionRegistry.enterForms((forms) => {
-      for (const formId of ['admin.servers.create', 'admin.servers.update'] as const) {
-        forms.extend(formId, {
-          zodShape: {
-            featureLimits: z.object({
-              proxies: z.number().int().min(0),
-            }),
+      // Leave `featureLimits.proxies` optional on server creation so omitting it lets
+      // the backend apply `settings.default_limit`.
+      forms.extend('admin.servers.create', {
+        zodShape: {
+          featureLimits: z.object({
+            proxies: z.preprocess(
+              (value) => (value === '' || value === null || value === undefined ? undefined : Number(value)),
+              z.number().int().min(0).optional(),
+            ),
+          }),
+        },
+        initialValues: {
+          featureLimits: {
+            proxies: undefined,
           },
-          initialValues: {
-            featureLimits: {
-              proxies: 0,
-            },
+        },
+        transform: (fields) =>
+          insertFieldsAfter(fields, 'featureLimits.schedules', {
+            type: 'number',
+            name: 'featureLimits.proxies',
+            label: () => getExtTranslations().t('serverForm.proxiesLimit', {}),
+            description: () => getExtTranslations().t('serverForm.proxiesLimitCreateDescription', {}),
+            required: false,
+            props: { placeholder: getExtTranslations().t('serverForm.proxiesLimitDefault', {}), min: 0 },
+          } satisfies FieldDef),
+      });
+
+      forms.extend('admin.servers.update', {
+        zodShape: {
+          featureLimits: z.object({
+            proxies: z.number().int().min(0),
+          }),
+        },
+        initialValues: {
+          featureLimits: {
+            proxies: 0,
           },
-          transform: (fields) =>
-            insertFieldsAfter(fields, 'featureLimits.schedules', {
-              type: 'number',
-              name: 'featureLimits.proxies',
-              label: () => getExtTranslations().t('serverForm.proxiesLimit', {}),
-              description: () => getExtTranslations().t('serverForm.proxiesLimitDescription', {}),
-              required: true,
-              props: { placeholder: '0', min: 0 },
-            } satisfies FieldDef),
-        });
-      }
+        },
+        transform: (fields) =>
+          insertFieldsAfter(fields, 'featureLimits.schedules', {
+            type: 'number',
+            name: 'featureLimits.proxies',
+            label: () => getExtTranslations().t('serverForm.proxiesLimit', {}),
+            description: () => getExtTranslations().t('serverForm.proxiesLimitDescription', {}),
+            required: true,
+            props: { placeholder: '0', min: 0 },
+          } satisfies FieldDef),
+      });
     });
   }
 }

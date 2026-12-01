@@ -1,5 +1,5 @@
 import { ModalProps } from '@mantine/core';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { httpErrorToHuman } from '@/api/axios.ts';
 import Button from '@/elements/buttons/Button.tsx';
 import { ServerCan } from '@/elements/Can.tsx';
@@ -91,8 +91,17 @@ export default function ProxyModal({
   const [intermediate, setIntermediate] = useState('');
   const [advancedConfig, setAdvancedConfig] = useState('');
 
+  const initializedForRef = useRef<string | null>(null);
+
   useEffect(() => {
-    if (!props.opened) return;
+    if (!props.opened) {
+      initializedForRef.current = null;
+      return;
+    }
+    const openKey = `${proxy?.uuid ?? 'new'}:${initialAllocationUuid ?? ''}`;
+    if (initializedForRef.current === openKey) return;
+    initializedForRef.current = openKey;
+
     setKind('custom');
     setDomain('');
     setManagedDomainUuid(options.managedDomains[0]?.uuid ?? null);
@@ -105,7 +114,7 @@ export default function ProxyModal({
     setCertificateKey('');
     setIntermediate('');
     setAdvancedConfig(proxy?.advancedConfig ?? '');
-  }, [props.opened]);
+  }, [props.opened, proxy, options, initialAllocationUuid, defaultMode]);
 
   const normalizedDomain = domain.trim().toLowerCase().replace(/\.$/, '');
   const normalizedName = name.trim().toLowerCase();
@@ -124,7 +133,10 @@ export default function ProxyModal({
       ? DOMAIN_REGEX.test(normalizedDomain)
       : !!managedDomain && LABEL_REGEX.test(normalizedName);
 
+  const canSubmit = !loading && domainValid && !!allocationUuid && !!certificateValid;
+
   const doSubmit = async () => {
+    if (!canSubmit) return;
     setLoading(true);
     const certificatePayload =
       certificateMode === 'custom' && certificate.trim()
@@ -242,7 +254,11 @@ export default function ProxyModal({
                     </Code>
                   ),
                 })}{' '}
-                {tExt('pages.server.modal.dnsChallenge', {})}
+                {certificateMode === 'letsencrypt'
+                  ? managedDomain.dnsChallenge
+                    ? tExt('pages.server.modal.dnsChallenge', {})
+                    : tExt('pages.server.modal.managedHttpValidation', {})
+                  : tExt('pages.server.modal.managedDnsOnly', {})}
               </Text>
             )}
           </>
@@ -318,17 +334,23 @@ export default function ProxyModal({
         <FlagSwitches value={flags} onChange={setFlags} tls={certificateMode !== 'http'} />
 
         {options.allowCustomNginx && (
-          <TextArea
-            label={tExt('pages.server.modal.advancedConfig', {})}
-            description={tExt('pages.server.modal.advancedConfigDescription', {})}
-            placeholder='client_max_body_size 50m;'
-            value={advancedConfig}
-            onChange={(e) => setAdvancedConfig(e.target.value)}
-            autosize
-            minRows={2}
-            maxRows={10}
-            ff='monospace'
-          />
+          <div>
+            <TextArea
+              label={tExt('pages.server.modal.advancedConfig', {})}
+              description={tExt('pages.server.modal.advancedConfigDescription', {})}
+              placeholder='client_max_body_size 50m;'
+              value={advancedConfig}
+              onChange={(e) => setAdvancedConfig(e.target.value)}
+              maxLength={4096}
+              autosize
+              minRows={2}
+              maxRows={10}
+              ff='monospace'
+            />
+            <Text size='xs' c='dimmed' ta='right' mt={4}>
+              {advancedConfig.length} / 4096
+            </Text>
+          </div>
         )}
 
         <ModalFooter>

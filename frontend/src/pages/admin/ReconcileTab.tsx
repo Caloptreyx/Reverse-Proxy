@@ -66,7 +66,22 @@ export default function ReconcileTab() {
         tExt('pages.admin.reconcile.fixed', { ok, failed: fixed.length - ok }),
         ok === fixed.length ? 'success' : 'error',
       );
-      setResults(new Map([...results, ...fixed.map((result) => [result.id, result] as const)]));
+      if (target === 'all') {
+        if (ok === fixed.length) {
+          try {
+            setItems(await getReconcile());
+          } catch {
+            setItems([]);
+          }
+          setResults(new Map());
+        } else {
+          const okIds = new Set(fixed.filter((result) => result.ok).map((result) => result.id));
+          setItems((prev) => (prev ? prev.filter((item) => !okIds.has(item.id)) : prev));
+          setResults(new Map(fixed.filter((result) => !result.ok).map((result) => [result.id, result] as const)));
+        }
+      } else {
+        setResults((prev) => new Map([...prev, ...fixed.map((result) => [result.id, result] as const)]));
+      }
       cleanup.refetch();
     } catch (msg) {
       addToast(httpErrorToHuman(msg), 'error');
@@ -98,7 +113,12 @@ export default function ReconcileTab() {
         <Alert color='green'>{tExt('pages.admin.reconcile.inSync', {})}</Alert>
       ) : (
         <Table
-          columns={[tExt('pages.admin.reconcile.cleanupKind', {}), tExt('pages.server.table.domain', {}), '', '']}
+          columns={[
+            tExt('pages.admin.reconcile.columnKind', {}),
+            tExt('pages.server.table.domain', {}),
+            tExt('pages.admin.reconcile.columnDetails', {}),
+            '',
+          ]}
           pagination={{ total: items.length, perPage: items.length, page: 1, data: items }}
         >
           {items.map((item) => {

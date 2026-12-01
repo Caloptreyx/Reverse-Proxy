@@ -9,6 +9,7 @@ import TableLink from '@/elements/data-display/TableLink.tsx';
 import Select from '@/elements/input/Select.tsx';
 import TextInput from '@/elements/input/TextInput.tsx';
 import Group from '@/elements/layout/Group.tsx';
+import ConfirmationModal from '@/elements/modals/ConfirmationModal.tsx';
 import ContextMenu, { ContextMenuToggle } from '@/elements/overlays/ContextMenu.tsx';
 import FormattedTimestamp from '@/elements/time/FormattedTimestamp.tsx';
 import Code from '@/elements/typography/Code.tsx';
@@ -16,7 +17,14 @@ import Text from '@/elements/typography/Text.tsx';
 import { useSearchablePaginatedTable } from '@/plugins/resource/useSearchablePaginatedTable.ts';
 import { useAdminCan } from '@/plugins/usePermissions.ts';
 import { useToast } from '@/providers/ToastProvider.tsx';
-import { deleteAdminProxy, getAdminProxies, type ProxyStatus, proxyStatusSchema, retryAdminProxy } from '../../api.ts';
+import {
+  type AdminProxy,
+  deleteAdminProxy,
+  getAdminProxies,
+  type ProxyStatus,
+  proxyStatusSchema,
+  retryAdminProxy,
+} from '../../api.ts';
 import StatusBadge from '../../components/StatusBadge.tsx';
 import { useExtTranslations } from '../../translations.ts';
 
@@ -27,6 +35,7 @@ export default function ProxiesTab() {
 
   const [status, setStatus] = useState<ProxyStatus | null>(null);
   const [failing, setFailing] = useState(0);
+  const [deleteTarget, setDeleteTarget] = useState<AdminProxy | null>(null);
 
   const { data, loading, error, search, setSearch, setPage, refetch } = useSearchablePaginatedTable({
     queryKey: ['dev.caloptreyx.reverseproxy', 'admin', 'proxies', status],
@@ -39,9 +48,22 @@ export default function ProxiesTab() {
     refetchInterval: 15000,
   });
 
-  const run = async (action: () => Promise<void>) => {
+  const doRetry = async (proxyUuid: string) => {
     try {
-      await action();
+      await retryAdminProxy(proxyUuid);
+      addToast(tExt('pages.server.toast.retrying', {}), 'success');
+      refetch();
+    } catch (msg) {
+      addToast(httpErrorToHuman(msg), 'error');
+    }
+  };
+
+  const doDelete = async () => {
+    if (!deleteTarget) return;
+    try {
+      await deleteAdminProxy(deleteTarget.uuid);
+      addToast(tExt('pages.server.toast.deleted', {}), 'success');
+      setDeleteTarget(null);
       refetch();
     } catch (msg) {
       addToast(httpErrorToHuman(msg), 'error');
@@ -50,6 +72,16 @@ export default function ProxiesTab() {
 
   return (
     <>
+      <ConfirmationModal
+        opened={!!deleteTarget}
+        onClose={() => setDeleteTarget(null)}
+        title={tExt('pages.server.deleteModal.title', {})}
+        confirm={tExt('pages.server.button.delete', {})}
+        onConfirmed={doDelete}
+      >
+        {deleteTarget ? tExt('pages.server.deleteModal.content', { domain: deleteTarget.domain }).md() : null}
+      </ConfirmationModal>
+
       <Group justify='space-between' mb='md'>
         <Badge color={failing > 0 ? 'red' : 'green'} size='lg'>
           {tExt('pages.admin.proxies.failing', { count: failing })}
@@ -101,15 +133,15 @@ export default function ProxiesTab() {
                 type: 'action',
                 icon: faRotateRight,
                 label: tExt('pages.server.button.retry', {}),
-                onClick: () => run(() => retryAdminProxy(proxy.uuid)),
+                onClick: () => doRetry(proxy.uuid),
                 color: 'gray',
-                canAccess: canManage && proxy.status !== 'live',
+                canAccess: canManage && (proxy.status === 'failed' || proxy.status === 'pending_dns'),
               },
               {
                 type: 'action',
                 icon: faTrash,
                 label: tExt('pages.server.button.delete', {}),
-                onClick: () => run(() => deleteAdminProxy(proxy.uuid)),
+                onClick: () => setDeleteTarget(proxy),
                 color: 'red',
                 canAccess: canManage,
               },

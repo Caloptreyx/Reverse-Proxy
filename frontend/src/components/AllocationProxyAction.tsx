@@ -19,13 +19,15 @@ export default function AllocationProxyAction({
 }) {
   const { t: tExt } = useExtTranslations();
   const { server } = useServerStore();
+  const canRead = useServerCan('proxies.read');
   const canCreate = useServerCan('proxies.create');
+  const canAccess = canRead && canCreate;
   const [opened, setOpened] = useState(false);
 
   const { data, refetch } = useQuery({
     queryKey: ['dev.caloptreyx.reverseproxy', 'server', server.uuid, 'proxies'],
     queryFn: () => getServerProxies(server.uuid),
-    enabled: canCreate,
+    enabled: canAccess,
   });
 
   const label = tExt('pages.server.button.create', {});
@@ -36,7 +38,7 @@ export default function AllocationProxyAction({
     label,
     onClick: () => setOpened(true),
     color: 'gray',
-    canAccess: canCreate,
+    canAccess,
     disabled: !data?.configured || data.proxies.length >= data.limit,
   };
   const existing = items.find((entry) => entry.type === 'action' && entry.label === label);

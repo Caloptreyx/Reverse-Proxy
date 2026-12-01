@@ -178,6 +178,7 @@ export const cleanupTaskSchema = z.object({
   payload: z.json(),
   attempts: z.number().int(),
   lastError: z.string().nullable(),
+  nextAttempt: z.coerce.date().optional(),
   created: z.coerce.date(),
 });
 export type CleanupTask = z.infer<typeof cleanupTaskSchema>;

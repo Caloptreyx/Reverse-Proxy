@@ -7,7 +7,10 @@ const translations = defineTranslations({
   translations: {
     serverForm: {
       proxiesLimit: 'Reverse Proxies',
+      proxiesLimitDefault: 'Default',
       proxiesLimitDescription: 'Maximum number of reverse proxies (web domains) this server may create.',
+      proxiesLimitCreateDescription:
+        'Maximum number of reverse proxies (web domains) this server may create. Leave empty to use the default limit.',
     },
     status: {
       pending_dns: 'Waiting for DNS',
@@ -83,6 +86,9 @@ const translations = defineTranslations({
           nameDescription: 'Lowercase letters, numbers and dashes only.',
           preview: 'Reachable at {fqdn}',
           dnsChallenge: 'DNS records and certificate are handled automatically.',
+          managedHttpValidation:
+            'DNS records are created automatically; the certificate is issued via HTTP validation.',
+          managedDnsOnly: 'DNS records are created automatically.',
           allocation: 'Port',
           allocationDescription: 'The server allocation the proxy forwards to.',
           scheme: 'Forward scheme',
@@ -139,7 +145,7 @@ const translations = defineTranslations({
             'Hostname or IP address users should point their DNS records at. Shown to them when adding a domain.',
           certificatesTitle: 'Certificates',
           certificatesDescription:
-            "Domains inside a zone configured in the Subdomain Manager extension are validated with a Cloudflare DNS-01 challenge, using that zone's API token. Every other domain falls back to an HTTP challenge and has to point at the DNS target above.",
+            "Domains inside a Cloudflare zone configured in the Subdomain Manager extension are validated with a Cloudflare DNS-01 challenge, using that zone's API token. Bunny, PowerDNS, and custom domains fall back to an HTTP-01 challenge and must point at the DNS target above.",
           dnsPropagationSeconds: 'DNS propagation wait (seconds)',
           dnsPropagationSecondsDescription:
             "How long certbot waits for the challenge record to propagate before Let's Encrypt checks it.",
@@ -151,6 +157,7 @@ const translations = defineTranslations({
           domainsTitle: 'Domain rules',
           allowedSuffixes: 'Allowed domain suffixes',
           allowedSuffixesDescription: 'Leave empty to allow any domain. Otherwise a domain must end in one of these.',
+          invalidSuffix: '{suffix} is not a valid domain suffix',
           blockedPatterns: 'Blocked domain patterns',
           blockedPatternsDescription: 'Case-insensitive regex patterns that a domain must not match.',
           invalidPattern: '{pattern} is not a valid regular expression',
@@ -205,6 +212,8 @@ const translations = defineTranslations({
           inSync: 'Everything is in sync.',
           notRun: 'Run a check to see drift between the panel and the proxy.',
           fixed: '{ok} fixed, {failed} failed.',
+          columnKind: 'Issue',
+          columnDetails: 'Details',
           kind: {
             missing_host: 'Missing host',
             drift: 'Drift',

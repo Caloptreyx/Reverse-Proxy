@@ -46,10 +46,14 @@ export default function ProxyRow({
   };
 
   const doDelete = async () => {
-    await deleteProxy(serverUuid, proxy.uuid);
-    addToast(tExt('pages.server.toast.deleted', {}), 'success');
-    setOpenModal(null);
-    onChanged();
+    try {
+      await deleteProxy(serverUuid, proxy.uuid);
+      addToast(tExt('pages.server.toast.deleted', {}), 'success');
+      setOpenModal(null);
+      onChanged();
+    } catch (msg) {
+      addToast(httpErrorToHuman(msg), 'error');
+    }
   };
 
   return (
@@ -108,7 +112,7 @@ export default function ProxyRow({
             }}
           >
             <TableData>
-              <CopyOnClick content={`https://${proxy.domain}`}>
+              <CopyOnClick content={`${proxy.certificateMode === 'http' ? 'http' : 'https'}://${proxy.domain}`}>
                 <Code>{proxy.domain}</Code>
               </CopyOnClick>
             </TableData>
