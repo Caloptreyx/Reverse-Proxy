@@ -207,6 +207,26 @@ impl ExtensionSettingsData {
     }
 }
 
+/// Normalizes an NPM base URL for equality comparisons (lowercases scheme/host,
+/// drops default ports and trailing slashes).
+pub fn normalize_npm_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match reqwest::Url::parse(trimmed) {
+        Ok(parsed) => parsed.as_str().trim_end_matches('/').to_string(),
+        Err(_) => trimmed.trim_end_matches('/').to_string(),
+    }
+}
+
+/// Whether two NPM URLs refer to the same normalized endpoint.
+pub fn same_npm_url(a: &str, b: &str) -> bool {
+    let a = normalize_npm_url(a);
+    let b = normalize_npm_url(b);
+    !a.is_empty() && a == b
+}
+
 #[async_trait::async_trait]
 impl SettingsSerializeExt for ExtensionSettingsData {
     async fn serialize(
@@ -312,5 +332,22 @@ impl SettingsDeserializeExt for ExtensionSettingsDataDeserializer {
             sync_enabled: serde_or!("sync_enabled", d.sync_enabled),
             sync_interval_seconds: serde_or!("sync_interval_seconds", d.sync_interval_seconds),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_npm_url_normalizes_case_default_port_and_trailing_slash() {
+        assert!(same_npm_url("http://npm:81", "http://NPM:81/"));
+        assert!(same_npm_url("https://npm.example.com:443/", "https://npm.example.com"));
+        assert!(same_npm_url("http://npm.example.com:80", "http://npm.example.com/"));
+        assert!(!same_npm_url("http://npm:81", "http://attacker.example.com:81"));
+        assert!(!same_npm_url("http://npm:81", "https://npm:81"));
+        assert!(!same_npm_url("http://npm:81", "http://npm:82"));
+        assert!(!same_npm_url("http://npm:81", "http://npm:81/api"));
+        assert!(!same_npm_url("", ""));
     }
 }

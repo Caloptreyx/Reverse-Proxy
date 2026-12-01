@@ -1,27 +1,28 @@
-use super::{DnsProvider, DnsRecordInput, StoredRecord};
-use std::time::Duration;
+use super::{DnsProvider, DnsRecordInput, StoredRecord, http_client};
 
 const BASE: &str = "https://api.cloudflare.com/client/v4";
 
 pub struct CloudflareProvider {
-    client: reqwest::Client,
     zone_id: String,
     token: String,
 }
 
 impl CloudflareProvider {
     pub fn new(zone_id: &str, token: &str) -> anyhow::Result<Self> {
+        let zone_id = zone_id.trim();
+        if !is_valid_zone_id(zone_id) {
+            return Err(anyhow::anyhow!(
+                "cloudflare: zone id must be a 32-character hexadecimal string"
+            ));
+        }
         Ok(Self {
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(15))
-                .build()?,
             zone_id: zone_id.to_string(),
             token: token.to_string(),
         })
     }
 
     fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
-        self.client
+        http_client()
             .request(method, format!("{BASE}{path}"))
             .bearer_auth(&self.token)
     }
@@ -53,6 +54,18 @@ impl CloudflareProvider {
     }
 }
 
+fn is_valid_zone_id(zone_id: &str) -> bool {
+    zone_id.len() == 32 && zone_id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_valid_record_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// Request body for `POST /zones/{zone}/dns_records` - not proxied, auto TTL.
 pub(crate) fn create_body(record: &DnsRecordInput) -> serde_json::Value {
     serde_json::json!({
@@ -66,6 +79,28 @@ pub(crate) fn create_body(record: &DnsRecordInput) -> serde_json::Value {
 
 #[async_trait::async_trait]
 impl DnsProvider for CloudflareProvider {
+    async fn name_in_use(&self, fqdn: &str) -> anyhow::Result<bool> {
+        let name = fqdn.trim().trim_end_matches('.').to_ascii_lowercase();
+        let response = self
+            .request(
+                reqwest::Method::GET,
+                &format!("/zones/{}/dns_records", self.zone_id),
+            )
+            .query(&[("name", name.as_str()), ("per_page", "5")])
+            .send()
+            .await?;
+
+        if !response.status().is_success() {
+            return Err(Self::response_error(response).await);
+        }
+
+        let body: serde_json::Value = response.json().await?;
+        let records = body["result"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("cloudflare: list response missing result"))?;
+        Ok(!records.is_empty())
+    }
+
     async fn create_record(&self, record: &DnsRecordInput) -> anyhow::Result<StoredRecord> {
         let response = self
             .request(
@@ -92,6 +127,11 @@ impl DnsProvider for CloudflareProvider {
     }
 
     async fn delete_record(&self, id: &str) -> anyhow::Result<()> {
+        let id = id.trim();
+        if !is_valid_record_id(id) {
+            return Err(anyhow::anyhow!("cloudflare: invalid record id `{id}`"));
+        }
+
         let response = self
             .request(
                 reqwest::Method::DELETE,
@@ -112,6 +152,15 @@ impl DnsProvider for CloudflareProvider {
 mod tests {
     use super::*;
     use crate::dns::DnsRecordType;
+
+    #[test]
+    fn validates_zone_id() {
+        assert!(CloudflareProvider::new("0123456789abcdef0123456789abcdef", "tok").is_ok());
+        assert!(CloudflareProvider::new("0123456789ABCDEF0123456789ABCDEF", "tok").is_ok());
+        for bad in ["", "1234", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "../zones/other"] {
+            assert!(CloudflareProvider::new(bad, "tok").is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn create_body_is_unproxied_auto_ttl() {

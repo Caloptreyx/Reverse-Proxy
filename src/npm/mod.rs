@@ -148,6 +148,19 @@ pub struct NpmClient {
     secret: String,
     cache_key: String,
     timeout: Duration,
+    use_cache: bool,
+    local_session: tokio::sync::Mutex<Option<Session>>,
+}
+
+fn compute_cache_key(base: &str, identity: &str, secret: &str, accept_invalid_certs: bool) -> String {
+    sha2::Sha256::digest(format!("{base}\n{identity}\n{secret}\n{accept_invalid_certs}"))
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn is_already_in_desired_state(err: &NpmError) -> bool {
+    err.status == StatusCode::BAD_REQUEST && err.message.to_ascii_lowercase().contains("already")
 }
 
 impl NpmClient {
@@ -161,25 +174,32 @@ impl NpmClient {
         accept_invalid_certs: bool,
     ) -> Result<Self, anyhow::Error> {
         let base = url.trim().trim_end_matches('/').to_string();
-        if base.is_empty() || identity.trim().is_empty() || secret.is_empty() {
+        let identity = identity.trim().to_string();
+        if base.is_empty() || identity.is_empty() || secret.is_empty() {
             anyhow::bail!("the nginx proxy manager connection is not configured");
         }
 
-        let cache_key = sha2::Sha256::digest(format!("{base}\n{identity}\n{secret}"))
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let cache_key = compute_cache_key(&base, &identity, secret, accept_invalid_certs);
 
         Ok(Self {
             http: reqwest::Client::builder()
                 .danger_accept_invalid_certs(accept_invalid_certs)
                 .build()?,
             base,
-            identity: identity.trim().to_string(),
+            identity,
             secret: secret.to_string(),
             cache_key,
             timeout,
+            use_cache: true,
+            local_session: tokio::sync::Mutex::new(None),
         })
+    }
+
+    /// Disables the shared `SESSION_CACHE` so login always hits the server live
+    /// without reading or polluting cached sessions (used by connection tests).
+    pub fn uncached(mut self) -> Self {
+        self.use_cache = false;
+        self
     }
 
     /// Identifies the server via its unauthenticated health endpoint.
@@ -215,11 +235,19 @@ impl NpmClient {
     }
 
     async fn session(&self, force_refresh: bool) -> Result<Session, anyhow::Error> {
-        if !force_refresh
-            && let Some(cached) = SESSION_CACHE.lock().await.get(&self.cache_key)
-            && cached.expires > Utc::now() + chrono::Duration::seconds(60)
-        {
-            return Ok(cached.clone());
+        if !force_refresh {
+            let min_expiry = Utc::now() + chrono::Duration::seconds(60);
+            if self.use_cache {
+                if let Some(cached) = SESSION_CACHE.lock().await.get(&self.cache_key)
+                    && cached.expires > min_expiry
+                {
+                    return Ok(cached.clone());
+                }
+            } else if let Some(cached) = self.local_session.lock().await.as_ref()
+                && cached.expires > min_expiry
+            {
+                return Ok(cached.clone());
+            }
         }
 
         let server = self.detect().await?;
@@ -254,10 +282,14 @@ impl NpmClient {
             server,
             expires,
         };
-        SESSION_CACHE
-            .lock()
-            .await
-            .insert(self.cache_key.clone(), session.clone());
+        if self.use_cache {
+            let mut cache = SESSION_CACHE.lock().await;
+            let now = Utc::now();
+            cache.retain(|_, entry| entry.expires > now);
+            cache.insert(self.cache_key.clone(), session.clone());
+        } else {
+            *self.local_session.lock().await = Some(session.clone());
+        }
         Ok(session)
     }
 
@@ -444,12 +476,16 @@ impl NpmClient {
                 self.timeout,
             )
             .await?;
-        // enabling an enabled host (or vice versa) is a 400 "already ..." -
-        // the desired state is reached either way
-        if response.status().is_success() || response.status() == StatusCode::BAD_REQUEST {
+        if response.status().is_success() {
             return Ok(());
         }
-        Err(Self::error_from(response).await.into())
+        let err = Self::error_from(response).await;
+        // enabling an enabled host (or vice versa) is a 400 "already ..." -
+        // the desired state is reached either way
+        if is_already_in_desired_state(&err) {
+            return Ok(());
+        }
+        Err(err.into())
     }
 
     // --- certificates ---
@@ -457,6 +493,15 @@ impl NpmClient {
     pub async fn certificates(&self) -> Result<Vec<NpmCertificate>, anyhow::Error> {
         self.call(Method::GET, "/api/nginx/certificates", Body::None)
             .await
+    }
+
+    pub async fn certificate(&self, id: i64) -> Result<Option<NpmCertificate>, anyhow::Error> {
+        self.call_optional(
+            Method::GET,
+            &format!("/api/nginx/certificates/{id}"),
+            Body::None,
+        )
+        .await
     }
 
     /// Certificates plus the ids of the hosts using each of them.
@@ -653,6 +698,37 @@ mod tests {
             let err = parse_login(&challenge, ["a=b"].into_iter()).unwrap_err();
             assert!(readable_error(&err).contains("two-factor"));
         }
+    }
+
+    #[test]
+    fn cache_key_distinguishes_tls_verification_mode() {
+        let strict = compute_cache_key("https://npm:81", "a@b.com", "pw", false);
+        let insecure = compute_cache_key("https://npm:81", "a@b.com", "pw", true);
+        assert_ne!(strict, insecure);
+    }
+
+    #[test]
+    fn already_in_desired_state_requires_400_and_already_message() {
+        let already = NpmError {
+            status: StatusCode::BAD_REQUEST,
+            message: "Host is ALREADY enabled".into(),
+            detail: None,
+        };
+        assert!(is_already_in_desired_state(&already));
+
+        let other_400 = NpmError {
+            status: StatusCode::BAD_REQUEST,
+            message: "Invalid host configuration".into(),
+            detail: None,
+        };
+        assert!(!is_already_in_desired_state(&other_400));
+
+        let not_400 = NpmError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: "Host is already enabled".into(),
+            detail: None,
+        };
+        assert!(!is_already_in_desired_state(&not_400));
     }
 
     fn env(key: &str) -> String {

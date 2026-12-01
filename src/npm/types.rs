@@ -150,10 +150,16 @@ pub struct NpmCertificate {
 
 impl NpmCertificate {
     pub fn expires_at(&self) -> Option<DateTime<Utc>> {
-        self.expires_on
-            .as_deref()
-            .and_then(|raw| chrono::NaiveDateTime::parse_from_str(raw, NPM_TIMESTAMP).ok())
-            .map(|dt| dt.and_utc())
+        let raw = self.expires_on.as_deref()?.trim();
+        if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
+            return Some(dt.with_timezone(&Utc));
+        }
+        for format in ["%Y-%m-%d %H:%M:%S%.f", NPM_TIMESTAMP] {
+            if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(raw, format) {
+                return Some(dt.and_utc());
+            }
+        }
+        None
     }
 
     pub fn is_letsencrypt(&self) -> bool {
@@ -385,7 +391,7 @@ mod tests {
     }
 
     #[test]
-    fn expires_at_parses_npm_format() {
+    fn expires_at_parses_sqlite_and_iso8601_formats() {
         let cert: NpmCertificate = serde_json::from_value(serde_json::json!({
             "id": 1, "provider": "letsencrypt", "expires_on": "2026-12-21 18:54:09"
         }))
@@ -394,6 +400,34 @@ mod tests {
             cert.expires_at().unwrap().to_rfc3339(),
             "2026-12-21T18:54:09+00:00"
         );
+
+        let iso = NpmCertificate {
+            expires_on: Some("2026-12-21T18:54:09.000Z".into()),
+            ..cert.clone()
+        };
+        assert_eq!(
+            iso.expires_at().unwrap().to_rfc3339(),
+            "2026-12-21T18:54:09+00:00"
+        );
+
+        let iso_offset = NpmCertificate {
+            expires_on: Some("2026-12-21T20:54:09+02:00".into()),
+            ..cert.clone()
+        };
+        assert_eq!(
+            iso_offset.expires_at().unwrap().to_rfc3339(),
+            "2026-12-21T18:54:09+00:00"
+        );
+
+        let fractional = NpmCertificate {
+            expires_on: Some("2026-12-21 18:54:09.123".into()),
+            ..cert.clone()
+        };
+        assert_eq!(
+            fractional.expires_at().unwrap().format("%Y-%m-%d %H:%M:%S").to_string(),
+            "2026-12-21 18:54:09"
+        );
+
         let bad = NpmCertificate {
             expires_on: Some("nonsense".into()),
             ..cert

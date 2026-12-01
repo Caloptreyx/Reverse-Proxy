@@ -11,7 +11,7 @@ async fn find_proxy(state: &State, server: &Server, uuid: uuid::Uuid) -> Result<
 }
 
 async fn api_proxy(state: &State, uuid: uuid::Uuid) -> Result<crate::db::ApiProxy, ApiResponse> {
-    JoinedProxy::by_uuid(&state.database, uuid)
+    JoinedProxy::by_uuid_write(&state.database, uuid)
         .await?
         .map(JoinedProxy::into_api)
         .ok_or_else(|| super::not_found("proxy"))
@@ -151,7 +151,7 @@ mod create {
         #[serde(flatten)]
         #[schema(inline)]
         flags: FlagsInput,
-        /// `letsencrypt` or `custom`.
+        /// `letsencrypt`, `custom` or `http`.
         #[garde(length(chars, min = 1, max = 15))]
         certificate_mode: String,
         #[garde(length(chars, max = 16384))]

@@ -2,12 +2,12 @@
 //! protection, reuse and expiry tracking.
 use super::{Ctx, invalid, upstream};
 use crate::{
-    db::{CertificateMode, Issuance, Proxy, ProxyStatus},
+    db::{CertificateMode, CleanupJob, CleanupTask, Issuance, Proxy, ProxyStatus},
     npm::{self, DnsChallenge, NpmCertificate, NpmClient},
     rules::{backoff, forward, marker},
 };
 use chrono::{DateTime, Utc};
-use std::net::IpAddr;
+use std::{collections::HashSet, net::IpAddr};
 
 pub struct CustomCertificate<'a> {
     pub certificate: &'a str,
@@ -77,6 +77,28 @@ pub fn previously_owned(proxy: &Proxy) -> Option<i64> {
         .flatten()
 }
 
+/// Selects an existing shared NPM certificate covering `domain` that stays
+/// valid beyond `valid_until`, excluding custom uploaded certificates and any
+/// certificate owned by this panel so tenants never inherit another tenant's
+/// certificate.
+pub(crate) fn select_reusable(
+    certificates: &[NpmCertificate],
+    instance_id: &str,
+    owned_ids: &HashSet<i64>,
+    domain: &str,
+    valid_until: DateTime<Utc>,
+) -> Option<NpmCertificate> {
+    certificates
+        .iter()
+        .filter(|certificate| certificate.provider != "other")
+        .filter(|certificate| !marker::is_owned_cert_nice_name(&certificate.nice_name, instance_id))
+        .filter(|certificate| !owned_ids.contains(&certificate.id))
+        .filter(|certificate| npm::covers_domain(&certificate.domain_names, domain))
+        .filter(|certificate| certificate.expires_at().is_some_and(|at| at > valid_until))
+        .max_by_key(|certificate| certificate.expires_at())
+        .cloned()
+}
+
 /// An existing NPM certificate covering `domain` that stays valid beyond the
 /// warning window.
 async fn reusable(
@@ -85,13 +107,20 @@ async fn reusable(
     domain: &str,
 ) -> Result<Option<NpmCertificate>, anyhow::Error> {
     let valid_until = Utc::now() + ctx.settings.warning_window();
-    Ok(client
-        .certificates()
-        .await?
-        .into_iter()
-        .filter(|certificate| npm::covers_domain(&certificate.domain_names, domain))
-        .filter(|certificate| certificate.expires_at().is_some_and(|at| at > valid_until))
-        .max_by_key(|certificate| certificate.expires_at()))
+    let mut owned_ids = Proxy::owned_certificate_ids(ctx.db()).await?;
+    for task in CleanupTask::all(ctx.db()).await? {
+        if let Some(CleanupJob::Certificate { id }) = task.job() {
+            owned_ids.insert(id);
+        }
+    }
+    let certificates = client.certificates().await?;
+    Ok(select_reusable(
+        &certificates,
+        &ctx.instance_id,
+        &owned_ids,
+        domain,
+        valid_until,
+    ))
 }
 
 /// DNS-01 via Cloudflare for Subdomain Manager domains hosted there.
@@ -139,6 +168,34 @@ async fn preflight(domain: &str, target: &str) -> forward::PreflightCheck {
 pub async fn issue(ctx: &Ctx, client: &NpmClient, proxy: &mut Proxy) -> Result<(), anyhow::Error> {
     let now = Utc::now();
 
+    let dns = dns_challenge(ctx, proxy).await?;
+    // Run HTTP-01 preflight before certificate reuse so tenants cannot claim a
+    // domain they don't point at the proxy via an existing wildcard certificate.
+    if dns.is_none()
+        && let Some(target) = ctx.settings.dns_target()
+    {
+        match preflight(&proxy.domain, target).await {
+            forward::PreflightCheck::Pass => {}
+            forward::PreflightCheck::Fail(reason) => {
+                proxy.set_status(ProxyStatus::PendingDns, Some(reason));
+                proxy.next_attempt =
+                    Some(now + backoff::preflight_retry_interval(proxy.created, now));
+                return Ok(());
+            }
+            forward::PreflightCheck::TargetUnresolved => {
+                proxy.set_status(
+                    ProxyStatus::PendingDns,
+                    Some(format!(
+                        "Could not resolve the configured DNS target `{target}` - retrying shortly"
+                    )),
+                );
+                proxy.next_attempt =
+                    Some(now + backoff::preflight_retry_interval(proxy.created, now));
+                return Ok(());
+            }
+        }
+    }
+
     if ctx.settings.reuse_certificates
         && let Some(certificate) = reusable(ctx, client, &proxy.domain).await?
     {
@@ -167,15 +224,8 @@ pub async fn issue(ctx: &Ctx, client: &NpmClient, proxy: &mut Proxy) -> Result<(
         return Ok(());
     }
 
-    let dns = dns_challenge(ctx, proxy).await?;
-    if dns.is_none()
-        && let Some(target) = ctx.settings.dns_target()
-        && let forward::PreflightCheck::Fail(reason) = preflight(&proxy.domain, target).await
-    {
-        proxy.set_status(ProxyStatus::PendingDns, Some(reason));
-        proxy.next_attempt = Some(now + backoff::preflight_retry_interval(proxy.created, now));
-        return Ok(());
-    }
+    // Serialize certbot invocations across the worker and periodic sync.
+    let _certbot = super::CERTBOT_LOCK.lock().await;
 
     // a failed login never reaches certbot - don't count it as an attempt
     client.server().await?;
@@ -283,7 +333,7 @@ pub async fn refresh_expiry(
 }
 
 /// Rate-limited renewal. Returns whether a fresh certificate is in place.
-async fn renew(ctx: &Ctx, client: &NpmClient, proxy: &mut Proxy, id: i64) -> bool {
+pub(crate) async fn renew(ctx: &Ctx, client: &NpmClient, proxy: &mut Proxy, id: i64) -> bool {
     let Ok((hour, week)) = Issuance::windows(ctx.db(), &proxy.domain).await else {
         return false;
     };
@@ -298,6 +348,8 @@ async fn renew(ctx: &Ctx, client: &NpmClient, proxy: &mut Proxy, id: i64) -> boo
     {
         return false;
     }
+
+    let _certbot = super::CERTBOT_LOCK.lock().await;
 
     match client.renew_certificate(id).await {
         Ok(certificate) => {
@@ -348,5 +400,53 @@ mod tests {
             .unwrap();
         assert_eq!(parts.certificate, "c");
         assert!(parts.intermediate.is_none());
+    }
+
+    #[test]
+    fn select_reusable_excludes_owned_and_custom_certs() {
+        let now = Utc::now();
+        let valid_until = now + chrono::Duration::days(14);
+        let far = (now + chrono::Duration::days(60))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let farther = (now + chrono::Duration::days(80))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let soon = (now + chrono::Duration::days(5))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+
+        let make = |id: i64, provider: &str, nice_name: &str, domains: &[&str], expires: &str| {
+            NpmCertificate {
+                id,
+                provider: provider.to_string(),
+                nice_name: nice_name.to_string(),
+                domain_names: domains.iter().map(|s| (*s).to_string()).collect(),
+                expires_on: Some(expires.to_string()),
+            }
+        };
+
+        let owned_nice = marker::cert_nice_name("inst1", uuid::Uuid::new_v4());
+        let certs = vec![
+            // custom uploaded cert -> must NOT be reused
+            make(1, "other", "wildcard", &["*.example.com"], &farther),
+            // panel-owned by nice_name -> must NOT be reused
+            make(2, "letsencrypt", &owned_nice, &["*.example.com"], &farther),
+            // panel-owned by DB id -> must NOT be reused
+            make(3, "letsencrypt", "tenant.example.com", &["*.example.com"], &farther),
+            // expiring too soon -> must NOT be reused
+            make(4, "letsencrypt", "admin-wc-old", &["*.example.com"], &soon),
+            // admin-created LE wildcard -> reusable
+            make(5, "letsencrypt", "admin-wc", &["*.example.com"], &far),
+        ];
+
+        let owned_ids = HashSet::from([3]);
+        let chosen = select_reusable(&certs, "inst1", &owned_ids, "app.example.com", valid_until)
+            .expect("admin wildcard should be reusable");
+        assert_eq!(chosen.id, 5);
+
+        // If only owned/custom certs exist, nothing is reused
+        let none = select_reusable(&certs[..4], "inst1", &owned_ids, "app.example.com", valid_until);
+        assert!(none.is_none());
     }
 }

@@ -137,7 +137,10 @@ fn read_token(
     let mut variable = false;
     loop {
         match c {
-            '{' if variable => raw.push(c),
+            '{' if variable => {
+                variable = false;
+                raw.push(c);
+            }
             '\\' => {
                 variable = false;
                 raw.push(c);
@@ -232,6 +235,12 @@ fn directive_names(config: &str) -> Result<Vec<String>, String> {
             }
             _ => {
                 let token = read_token(c, &mut chars)?;
+                if token.contains("(?") {
+                    return Err(
+                        "PCRE extensions such as named capture groups (`(?...`) are not allowed in the custom nginx configuration"
+                            .into(),
+                    );
+                }
                 if !statement_started {
                     names.push(token);
                     statement_started = true;
@@ -446,6 +455,47 @@ mod tests {
     fn rejects_marker_and_length() {
         assert!(validate(&format!("{MARKER_PREFIX} instance=x proxy=y")).is_err());
         assert!(validate(&"a".repeat(MAX_LENGTH + 1)).is_err());
+    }
+
+    #[test]
+    fn rejects_pcre_named_capture_ssrf_and_extensions() {
+        for config in [
+            "if ($http_x_target ~ \"(?<server>[^:]+):(?<port>[0-9]+)\") { return 200; }",
+            "if ($http_x ~ '(?'port'[0-9]+)') { add_header X 1; }",
+            "if ($http_x ~ (?P<forward_scheme>https?)) { add_header X 1; }",
+            "rewrite ^/(?<server>[^/]+)/ / break;",
+            "location ~ \"^/(?P<server>.*)\" { add_header X 1; }",
+            "location ~* '(?'forward_scheme'https)' { expires 1d; }",
+            "add_header X \"(?<server>127.0.0.1)\";",
+            "rewrite ^/(?:foo|bar) /baz break;",
+            // escaped backslash before `(?` still leaves `(?`
+            "if ($host ~ \"\\\\(?<server>.*)\") { return 200; }",
+        ] {
+            assert!(validate(config).is_err(), "{config}");
+        }
+        // comments with `(?` remain harmless
+        assert!(validate("# (?<server>ignored)\nadd_header X 1;").is_ok());
+    }
+
+    #[test]
+    fn dollar_double_brace_does_not_desync_braces() {
+        for config in [
+            // `${{` opens a block on the second `{`, so `root` is a directive and rejected
+            "add_header X ${{ root /etc; }",
+            // unclosed `{` from the second brace
+            "add_header X ${{;",
+            // trying to escape the surrounding server block with an extra `}`
+            "add_header X ${{; } }",
+            // nested `${{` hiding proxy_pass
+            "location ${{ proxy_pass http://127.0.0.1:81; }",
+        ] {
+            assert!(validate(config).is_err(), "{config}");
+        }
+        // valid variable interpolation still works
+        assert!(validate("add_header X ${host};").is_ok());
+        assert!(validate("add_header X $${host};").is_ok());
+        // `${` followed by a valid block with allowed directives is balanced and parsed properly
+        assert!(validate("location /${x} { add_header X 1; }").is_ok());
     }
 
     #[test]

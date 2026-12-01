@@ -63,6 +63,8 @@ pub enum PreflightCheck {
     Pass,
     /// Readable message explaining what to fix.
     Fail(String),
+    /// The configured DNS target hostname itself could not be resolved right now.
+    TargetUnresolved,
 }
 
 /// DNS preflight for HTTP-01: `resolved` are the IPs the domain currently
@@ -73,7 +75,7 @@ pub fn compare_preflight(domain: &str, resolved: &[IpAddr], targets: &[IpAddr]) 
         return PreflightCheck::Fail(format!("{domain} does not resolve yet"));
     }
     if targets.is_empty() {
-        return PreflightCheck::Pass;
+        return PreflightCheck::TargetUnresolved;
     }
     if resolved.iter().any(|ip| targets.contains(ip)) {
         return PreflightCheck::Pass;
@@ -194,10 +196,10 @@ mod tests {
             compare_preflight("play.example.com", &[other, target], &[target]),
             PreflightCheck::Pass
         ));
-        // a target hostname that doesn't resolve can't be checked
+        // a target hostname that doesn't resolve must retry rather than pass
         assert!(matches!(
             compare_preflight("play.example.com", &[other], &[]),
-            PreflightCheck::Pass
+            PreflightCheck::TargetUnresolved
         ));
 
         match compare_preflight("play.example.com", &[other], &[target]) {
@@ -206,14 +208,14 @@ mod tests {
                 assert!(message.contains("1.2.3.4"));
                 assert!(message.contains("A record"));
             }
-            PreflightCheck::Pass => panic!("mismatched ips should fail"),
+            _ => panic!("mismatched ips should fail"),
         }
 
         match compare_preflight("play.example.com", &[], &[target]) {
             PreflightCheck::Fail(message) => {
                 assert_eq!(message, "play.example.com does not resolve yet");
             }
-            PreflightCheck::Pass => panic!("unresolving domain should fail"),
+            _ => panic!("unresolving domain should fail"),
         }
     }
 }

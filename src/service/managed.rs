@@ -40,6 +40,21 @@ pub async fn create_records(
     };
 
     let provider = domain.provider_client(ctx.db()).await?;
+    match provider.name_in_use(fqdn).await {
+        Ok(true) => {
+            return Err(super::conflict(
+                "a dns record with this name already exists in the zone",
+            ));
+        }
+        Ok(false) => {}
+        Err(err) => {
+            return Err(super::user_error(
+                format!("failed to check existing dns records: {err}"),
+                axum::http::StatusCode::BAD_GATEWAY,
+            ));
+        }
+    }
+
     match provider.create_record(&planned_record(fqdn, target)).await {
         Ok(stored) => Ok(vec![stored]),
         Err(err) => Err(super::user_error(

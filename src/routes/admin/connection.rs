@@ -63,10 +63,13 @@ mod test {
         permissions.has_admin_permission("proxies.manage")?;
 
         let stored = crate::service::current_settings(&state).await?;
-        let secret = data
-            .npm_secret
-            .filter(|secret| !secret.is_empty())
-            .or(stored.npm_secret)
+        let url = data.npm_url.as_deref().unwrap_or(&stored.npm_url);
+        let url_unchanged = crate::settings::same_npm_url(url, &stored.npm_url);
+        let supplied_secret = data.npm_secret.filter(|secret| !secret.is_empty());
+        let missing_secret_for_new_url =
+            supplied_secret.is_none() && !url_unchanged && stored.npm_secret.is_some();
+        let secret = supplied_secret
+            .or_else(|| url_unchanged.then_some(stored.npm_secret).flatten())
             .unwrap_or_default();
         let timeout = data
             .request_timeout_seconds
@@ -77,14 +80,21 @@ mod test {
         let mut version = None;
         let mut email = None;
 
-        let client = NpmClient::new(
-            data.npm_url.as_deref().unwrap_or(&stored.npm_url),
-            data.npm_identity.as_deref().unwrap_or(&stored.npm_identity),
-            &secret,
-            Duration::from_secs(timeout as u64),
-            data.npm_accept_invalid_certs
-                .unwrap_or(stored.npm_accept_invalid_certs),
-        );
+        let client = if missing_secret_for_new_url {
+            Err(anyhow::anyhow!(
+                "enter the password to test a different instance url"
+            ))
+        } else {
+            NpmClient::new(
+                url,
+                data.npm_identity.as_deref().unwrap_or(&stored.npm_identity),
+                &secret,
+                Duration::from_secs(timeout as u64),
+                data.npm_accept_invalid_certs
+                    .unwrap_or(stored.npm_accept_invalid_certs),
+            )
+            .map(NpmClient::uncached)
+        };
 
         let mut server = None;
         let connected = match &client {

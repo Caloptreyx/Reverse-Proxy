@@ -41,6 +41,7 @@ pub struct CleanupTask {
     pub payload: Json<serde_json::Value>,
     pub attempts: i32,
     pub last_error: Option<String>,
+    pub next_attempt: DateTime<Utc>,
     pub created: DateTime<Utc>,
 }
 
@@ -51,13 +52,17 @@ impl CleanupTask {
 
     pub async fn queue(database: &Database, job: &CleanupJob, error: &str) {
         let payload = serde_json::to_value(job).unwrap_or_default();
+        let next_attempt = Utc::now()
+            + chrono::Duration::from_std(crate::rules::backoff::cleanup_backoff(1))
+                .unwrap_or_else(|_| chrono::Duration::minutes(1));
         if let Err(err) = sqlx::query(
-            "INSERT INTO dev_caloptreyx_reverseproxy_cleanup (kind, payload, last_error)
-             VALUES ($1, $2, $3)",
+            "INSERT INTO dev_caloptreyx_reverseproxy_cleanup (kind, payload, last_error, next_attempt)
+             VALUES ($1, $2, $3, $4)",
         )
         .bind(job.kind())
         .bind(Json(payload))
         .bind(error)
+        .bind(next_attempt)
         .execute(database.write())
         .await
         {
@@ -73,7 +78,9 @@ impl CleanupTask {
 
     pub async fn pending(database: &Database) -> Result<Vec<Self>, sqlx::Error> {
         sqlx::query_as(
-            "SELECT * FROM dev_caloptreyx_reverseproxy_cleanup WHERE attempts < $1 ORDER BY created",
+            "SELECT * FROM dev_caloptreyx_reverseproxy_cleanup
+             WHERE attempts < $1 AND next_attempt <= NOW()
+             ORDER BY next_attempt, created",
         )
         .bind(MAX_CLEANUP_ATTEMPTS)
         .fetch_all(database.read())
@@ -88,12 +95,17 @@ impl CleanupTask {
     }
 
     pub async fn fail(&self, database: &Database, error: &str) -> Result<(), sqlx::Error> {
+        let next_attempts = self.attempts + 1;
+        let delay = crate::rules::backoff::cleanup_backoff(next_attempts);
+        let next_attempt = Utc::now()
+            + chrono::Duration::from_std(delay).unwrap_or_else(|_| chrono::Duration::hours(6));
         sqlx::query(
             "UPDATE dev_caloptreyx_reverseproxy_cleanup
-             SET attempts = attempts + 1, last_error = $2 WHERE uuid = $1",
+             SET attempts = attempts + 1, last_error = $2, next_attempt = $3 WHERE uuid = $1",
         )
         .bind(self.uuid)
         .bind(error)
+        .bind(next_attempt)
         .execute(database.write())
         .await?;
         Ok(())

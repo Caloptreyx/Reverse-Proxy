@@ -18,6 +18,25 @@ pub fn backoff_after_failure(attempts: i32) -> Option<Duration> {
     BACKOFF.get(attempts as usize - 1).copied()
 }
 
+/// Exponential backoff for failed remote cleanup tasks (1-based attempt count),
+/// capped at 6 hours so 20 retries span several days across outages.
+pub const CLEANUP_BACKOFF: [Duration; 5] = [
+    Duration::from_secs(60),          // 1m
+    Duration::from_secs(5 * 60),      // 5m
+    Duration::from_secs(15 * 60),     // 15m
+    Duration::from_secs(60 * 60),     // 1h
+    Duration::from_secs(6 * 60 * 60), // 6h (cap)
+];
+
+/// `attempts` is the failure count including the failure that just happened.
+pub fn cleanup_backoff(attempts: i32) -> Duration {
+    let index = attempts.saturating_sub(1).max(0) as usize;
+    CLEANUP_BACKOFF
+        .get(index)
+        .copied()
+        .unwrap_or(CLEANUP_BACKOFF[CLEANUP_BACKOFF.len() - 1])
+}
+
 /// DNS preflight retry interval: every 5 minutes for the first 24 hours after
 /// creation, then hourly.
 pub fn preflight_retry_interval(created: DateTime<Utc>, now: DateTime<Utc>) -> Duration {
@@ -75,6 +94,17 @@ mod tests {
         assert_eq!(backoff_after_failure(3), Some(Duration::from_secs(21600)));
         assert_eq!(backoff_after_failure(4), Some(Duration::from_secs(86400)));
         assert_eq!(backoff_after_failure(5), None);
+    }
+
+    #[test]
+    fn cleanup_backoff_schedule_caps_at_six_hours() {
+        assert_eq!(cleanup_backoff(0), Duration::from_secs(60));
+        assert_eq!(cleanup_backoff(1), Duration::from_secs(60));
+        assert_eq!(cleanup_backoff(2), Duration::from_secs(300));
+        assert_eq!(cleanup_backoff(3), Duration::from_secs(900));
+        assert_eq!(cleanup_backoff(4), Duration::from_secs(3600));
+        assert_eq!(cleanup_backoff(5), Duration::from_secs(21600));
+        assert_eq!(cleanup_backoff(20), Duration::from_secs(21600));
     }
 
     #[test]

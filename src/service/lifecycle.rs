@@ -66,8 +66,9 @@ pub async fn create(
     }
     let advanced_config = validate::advanced_config(ctx, input.advanced_config)?.unwrap_or_default();
 
-    let mut proxy = Proxy::insert(
+    let mut proxy = Proxy::insert_within_limit(
         ctx.db(),
+        limit,
         NewProxy {
             server_uuid: server.uuid,
             allocation_uuid: input.allocation_uuid,
@@ -86,6 +87,11 @@ pub async fn create(
             super::conflict("this domain is already used by another proxy")
         }
         _ => err.into(),
+    })?
+    .ok_or_else(|| {
+        invalid(format!(
+            "this server has reached its limit of {limit} reverse proxies"
+        ))
     })?;
 
     let provisioned = async {
@@ -148,6 +154,11 @@ pub async fn update(
 ) -> Result<(Proxy, Option<String>), anyhow::Error> {
     let client = ctx.client()?;
 
+    let lost_port = proxy.allocation_uuid.is_none();
+    if lost_port && input.allocation_uuid.is_none() {
+        return Err(invalid("choose a new port for this proxy"));
+    }
+
     if let Some(allocation_uuid) = input.allocation_uuid {
         verify_allocation(ctx, server, allocation_uuid).await?;
         proxy.allocation_uuid = Some(allocation_uuid);
@@ -164,11 +175,6 @@ pub async fn update(
         .certificate_mode
         .map(|mode| validate::certificate_mode(ctx, mode))
         .transpose()?;
-
-    let lost_port = proxy.status_message.as_deref() == Some(ALLOCATION_REMOVED);
-    if lost_port && input.allocation_uuid.is_none() {
-        return Err(invalid("choose a new port for this proxy"));
-    }
 
     // certificate changes: (replaced owned certificate, freshly uploaded one)
     let mut replaced = None;
@@ -258,6 +264,18 @@ pub async fn retry(ctx: &Ctx, mut proxy: Proxy, enforce_cooldown: bool) -> Resul
     }
     if proxy.allocation_uuid.is_none() {
         return Err(invalid("choose a port for this proxy first"));
+    }
+    if proxy.certificate_mode == CertificateMode::Custom {
+        if proxy.certificate_id().is_none() {
+            return Err(invalid(
+                "the uploaded certificate is missing - edit the proxy to upload a new certificate",
+            ));
+        }
+        if proxy.certificate_expires.is_some_and(|at| at <= Utc::now()) {
+            return Err(invalid(
+                "the uploaded certificate has expired - edit the proxy to upload a renewed certificate",
+            ));
+        }
     }
     if enforce_cooldown
         && let Some(last) = proxy.last_attempt

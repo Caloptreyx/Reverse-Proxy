@@ -74,11 +74,24 @@ mod put {
         let mut settings = state.settings.get_mut().await?;
         let extension = settings.find_mut_extension_settings::<ExtensionSettingsData>()?;
 
-        // the password is write-only, the instance id is never editable
+        // the password is write-only and only reused when the NPM URL is unchanged;
+        // the instance id and per-node forward host overrides are managed elsewhere
+        let url_unchanged = crate::settings::same_npm_url(&data.npm_url, &extension.npm_url);
         if data.npm_secret.as_deref().is_none_or(str::is_empty) {
-            data.npm_secret = extension.npm_secret.clone();
+            if url_unchanged {
+                data.npm_secret = extension.npm_secret.clone();
+            } else if !data.npm_url.trim().is_empty() && extension.npm_secret.is_some() {
+                return ApiResponse::new_serialized(ApiError::new_value(&[
+                    "enter the password when changing the instance url",
+                ]))
+                .with_status(StatusCode::BAD_REQUEST)
+                .ok();
+            } else {
+                data.npm_secret = None;
+            }
         }
         data.instance_id = extension.instance_id.clone();
+        data.node_forward_hosts = extension.node_forward_hosts.clone();
         let secret_changed = data.npm_secret != extension.npm_secret;
         *extension = data;
 

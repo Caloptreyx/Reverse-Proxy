@@ -119,6 +119,11 @@ pub fn is_rejection(err: &anyhow::Error) -> bool {
 
 static WAKE: LazyLock<Notify> = LazyLock::new(Notify::new);
 
+/// Process-wide lock serializing certbot operations (issuance in the worker and
+/// renewal in the periodic sync) because certbot cannot run concurrently.
+pub(crate) static CERTBOT_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 /// Wakes the issuance worker after something was scheduled.
 pub fn wake_worker() {
     WAKE.notify_one();

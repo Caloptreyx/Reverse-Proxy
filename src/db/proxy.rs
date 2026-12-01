@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use shared::{database::Database, models::Pagination};
 use sqlx::types::{Json, ipnetwork::IpNetwork};
+use std::collections::HashSet;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -132,6 +133,18 @@ impl Proxy {
         .await
     }
 
+    pub async fn by_uuid_write(
+        database: &Database,
+        uuid: Uuid,
+    ) -> Result<Option<Self>, sqlx::Error> {
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT * FROM {TABLE} WHERE uuid = $1"
+        )))
+        .bind(uuid)
+        .fetch_optional(database.write())
+        .await
+    }
+
     pub async fn by_server_uuid_uuid(
         database: &Database,
         server_uuid: Uuid,
@@ -218,8 +231,43 @@ impl Proxy {
         .await
     }
 
-    pub async fn insert(database: &Database, new: NewProxy<'_>) -> Result<Self, sqlx::Error> {
-        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    pub async fn owned_certificate_ids(database: &Database) -> Result<HashSet<i64>, sqlx::Error> {
+        let ids: Vec<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT DISTINCT npm_certificate_id FROM {TABLE}
+             WHERE certificate_owned = true AND npm_certificate_id IS NOT NULL"
+        )))
+        .fetch_all(database.read())
+        .await?;
+        Ok(ids.into_iter().map(i64::from).collect())
+    }
+
+    /// Inserts a new proxy atomically if the server has fewer than `limit` proxies.
+    /// Uses a per-server advisory transaction lock to prevent concurrent requests
+    /// from racing past the limit. Returns `Ok(None)` when the limit is reached.
+    pub async fn insert_within_limit(
+        database: &Database,
+        limit: i32,
+        new: NewProxy<'_>,
+    ) -> Result<Option<Self>, sqlx::Error> {
+        let mut tx = database.write().begin().await?;
+
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('dev.caloptreyx.reverseproxy:' || $1))")
+            .bind(new.server_uuid.to_string())
+            .execute(&mut *tx)
+            .await?;
+
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {TABLE} WHERE server_uuid = $1"
+        )))
+        .bind(new.server_uuid)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        if count >= i64::from(limit) {
+            return Ok(None);
+        }
+
+        let proxy: Self = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {TABLE}
                  (server_uuid, allocation_uuid, domain, managed_domain_uuid, managed_name,
                   forward_scheme, websockets, caching, http2, hsts, hsts_subdomains,
@@ -242,8 +290,11 @@ impl Proxy {
         .bind(new.flags.block_exploits)
         .bind(new.advanced_config)
         .bind(new.certificate_mode)
-        .fetch_one(database.write())
-        .await
+        .fetch_one(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(Some(proxy))
     }
 
     /// Persists every mutable column.
@@ -313,18 +364,16 @@ impl Proxy {
         Ok(())
     }
 
-    /// Picks up user-editable columns changed since this row was loaded.
-    /// Returns `false` when the proxy was deleted meanwhile.
-    pub async fn reload_config(&mut self, database: &Database) -> Result<bool, sqlx::Error> {
-        let Some(fresh) = Self::by_uuid(database, self.uuid).await? else {
-            return Ok(false);
-        };
-        self.allocation_uuid = fresh.allocation_uuid;
-        self.forward_scheme = fresh.forward_scheme;
-        self.flags = fresh.flags;
-        self.advanced_config = fresh.advanced_config;
-        self.certificate_mode = fresh.certificate_mode;
-        Ok(true)
+    /// Lightweight heartbeat update that touches only `last_synced` without
+    /// risking clobbering concurrent state updates.
+    pub async fn touch_synced(database: &Database, uuid: Uuid) -> Result<(), sqlx::Error> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {TABLE} SET last_synced = now() WHERE uuid = $1"
+        )))
+        .bind(uuid)
+        .execute(database.write())
+        .await?;
+        Ok(())
     }
 
     pub async fn delete(&self, database: &Database) -> Result<(), sqlx::Error> {
@@ -352,12 +401,15 @@ pub struct JoinedProxy {
 }
 
 impl JoinedProxy {
-    pub async fn by_uuid(database: &Database, uuid: Uuid) -> Result<Option<Self>, sqlx::Error> {
+    pub async fn by_uuid_write(
+        database: &Database,
+        uuid: Uuid,
+    ) -> Result<Option<Self>, sqlx::Error> {
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "{JOINED_SELECT} WHERE p.uuid = $1"
         )))
         .bind(uuid)
-        .fetch_optional(database.read())
+        .fetch_optional(database.write())
         .await
     }
 

@@ -28,18 +28,12 @@ pub async fn resolve_domain(
     let resolved = match request {
         DomainRequest::Custom { domain } => {
             let fqdn = domain::validate_domain(domain).map_err(invalid)?;
-            domain::domain_allowed(&fqdn, &settings.allowed_suffixes, &settings.blocked())
-                .map_err(invalid)?;
+            domain::domain_allowed(&fqdn, &settings.allowed_suffixes, &[]).map_err(invalid)?;
 
             if integration && sm::domain_shadowed(ctx.db(), &fqdn).await? {
                 return Err(invalid(
                     "this domain is managed by the panel - choose it as a managed subdomain instead",
                 ));
-            }
-            if let Some(panel_host) = panel_host(ctx).await
-                && domain::is_under(&fqdn, &panel_host)
-            {
-                return Err(invalid("this domain belongs to the panel itself"));
             }
 
             ResolvedDomain {
@@ -73,12 +67,28 @@ pub async fn resolve_domain(
                 return Err(conflict("this name is already used by a subdomain"));
             }
 
+            let fqdn = domain::validate_domain(&format!("{name}.{}", managed.domain))
+                .map_err(invalid)?;
+
             ResolvedDomain {
-                fqdn: format!("{name}.{}", managed.domain),
+                fqdn,
                 managed: Some((managed, name)),
             }
         }
     };
+
+    if settings
+        .blocked()
+        .iter()
+        .any(|pattern| pattern.is_match(&resolved.fqdn))
+    {
+        return Err(invalid("this domain is not allowed"));
+    }
+    if let Some(panel_host) = panel_host(ctx).await
+        && domain::is_under(&resolved.fqdn, &panel_host)
+    {
+        return Err(invalid("this domain belongs to the panel itself"));
+    }
 
     if Proxy::domain_taken(ctx.db(), &resolved.fqdn).await? {
         return Err(conflict("this domain is already used by another proxy"));
