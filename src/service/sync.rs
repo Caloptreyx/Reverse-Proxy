@@ -58,6 +58,15 @@ pub async fn pass(ctx: &Ctx) -> Result<(), anyhow::Error> {
             continue;
         };
 
+        // Intentionally disabled proxies stay paused: skip renewals and
+        // nginx_online health checks until re-enabled.
+        if !proxy.enabled {
+            if let Err(err) = Proxy::touch_synced(ctx.db(), proxy.uuid).await {
+                tracing::warn!(proxy = %proxy.uuid, "failed to update last_synced: {err:?}");
+            }
+            continue;
+        }
+
         let before = (
             proxy.status,
             proxy.status_message.clone(),

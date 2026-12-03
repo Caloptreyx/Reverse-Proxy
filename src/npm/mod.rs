@@ -796,6 +796,7 @@ mod tests {
                 &marker::build_marker("itest", proxy_uuid),
                 "client_max_body_size 10m;",
             ),
+            enabled: true,
         };
 
         let host = client.create_proxy_host(&payload).await.unwrap();

@@ -6,7 +6,7 @@ pub use cleanup::{CleanupJob, CleanupTask};
 pub use ledger::Issuance;
 pub use proxy::{
     ApiAdminProxy, ApiProxy, CertificateMode, JoinedProxy, NewProxy, Proxy, ProxyFlags,
-    ProxyStatus,
+    ProxyStatus, ProxyStatusFilter,
 };
 
 /// Implements `sqlx` encode/decode for a fieldless enum stored as text, plus

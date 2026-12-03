@@ -15,6 +15,31 @@ text_enum!(ProxyStatus {
     Failed => "failed",
 });
 
+/// Admin list filter: the four live/pending statuses (enabled proxies only)
+/// plus `disabled` (`enabled = false`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyStatusFilter {
+    PendingDns,
+    Issuing,
+    Live,
+    Failed,
+    Disabled,
+}
+
+impl ProxyStatusFilter {
+    /// `(enabled_filter, status_filter)` for SQL filtering.
+    pub fn sql_filters(self) -> (bool, Option<&'static str>) {
+        match self {
+            Self::Disabled => (false, None),
+            Self::PendingDns => (true, Some("pending_dns")),
+            Self::Issuing => (true, Some("issuing")),
+            Self::Live => (true, Some("live")),
+            Self::Failed => (true, Some("failed")),
+        }
+    }
+}
+
 text_enum!(CertificateMode {
     Letsencrypt => "letsencrypt",
     Custom => "custom",
@@ -47,6 +72,7 @@ pub struct Proxy {
     pub flags: ProxyFlags,
     pub advanced_config: String,
     pub certificate_mode: CertificateMode,
+    pub enabled: bool,
     pub status: ProxyStatus,
     pub status_message: Option<String>,
     pub npm_proxy_host_id: Option<i32>,
@@ -191,14 +217,25 @@ impl Proxy {
         .await
     }
 
-    /// Proxies whose next worker attempt is due, oldest first.
+    /// Enabled proxies whose next worker attempt is due, oldest first.
     pub async fn due(database: &Database) -> Result<Vec<Self>, sqlx::Error> {
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT * FROM {TABLE}
-             WHERE next_attempt IS NOT NULL AND next_attempt <= now()
+             WHERE enabled = true AND next_attempt IS NOT NULL AND next_attempt <= now()
              ORDER BY next_attempt"
         )))
         .fetch_all(database.read())
+        .await
+    }
+
+    /// Enabled proxies currently in a failed or pending-DNS state.
+    pub async fn all_retryable_candidates(database: &Database) -> Result<Vec<Self>, sqlx::Error> {
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT * FROM {TABLE}
+             WHERE enabled = true AND status IN ('failed', 'pending_dns')
+             ORDER BY created"
+        )))
+        .fetch_all(database.write())
         .await
     }
 
@@ -216,7 +253,7 @@ impl Proxy {
 
     pub async fn count_failing(database: &Database) -> Result<i64, sqlx::Error> {
         sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT COUNT(*) FROM {TABLE} WHERE status <> 'live'"
+            "SELECT COUNT(*) FROM {TABLE} WHERE enabled = true AND status <> 'live'"
         )))
         .fetch_one(database.read())
         .await
@@ -304,10 +341,10 @@ impl Proxy {
                  allocation_uuid = $2, managed_dns_records = $3, forward_scheme = $4,
                  websockets = $5, caching = $6, http2 = $7, hsts = $8, hsts_subdomains = $9,
                  force_https = $10, block_exploits = $11, advanced_config = $12,
-                 certificate_mode = $13, status = $14, status_message = $15,
-                 npm_proxy_host_id = $16, npm_certificate_id = $17, certificate_owned = $18,
-                 certificate_expires = $19, issue_attempts = $20, last_attempt = $21,
-                 next_attempt = $22, last_synced = $23
+                 certificate_mode = $13, enabled = $14, status = $15, status_message = $16,
+                 npm_proxy_host_id = $17, npm_certificate_id = $18, certificate_owned = $19,
+                 certificate_expires = $20, issue_attempts = $21, last_attempt = $22,
+                 next_attempt = $23, last_synced = $24
              WHERE uuid = $1"
         )))
         .bind(self.uuid)
@@ -323,6 +360,7 @@ impl Proxy {
         .bind(self.flags.block_exploits)
         .bind(&self.advanced_config)
         .bind(self.certificate_mode)
+        .bind(self.enabled)
         .bind(self.status)
         .bind(&self.status_message)
         .bind(self.npm_proxy_host_id)
@@ -431,19 +469,29 @@ impl JoinedProxy {
         page: i64,
         per_page: i64,
         search: Option<&str>,
-        status: Option<ProxyStatus>,
+        status: Option<ProxyStatusFilter>,
     ) -> Result<Pagination<ApiAdminProxy>, sqlx::Error> {
+        let (enabled_filter, status_filter) = match status {
+            Some(filter) => {
+                let (enabled, status) = filter.sql_filters();
+                (Some(enabled), status)
+            }
+            None => (None, None),
+        };
+
         let rows: Vec<Self> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "{JOINED_SELECT}
              WHERE ($1::text IS NULL
                     OR p.domain ILIKE '%' || $1 || '%'
                     OR sv.name ILIKE '%' || $1 || '%'
                     OR u.username ILIKE '%' || $1 || '%')
-               AND ($2::text IS NULL OR p.status = $2)
-             ORDER BY p.created LIMIT $3 OFFSET $4"
+               AND ($2::bool IS NULL OR p.enabled = $2)
+               AND ($3::text IS NULL OR p.status = $3)
+             ORDER BY p.created LIMIT $4 OFFSET $5"
         )))
         .bind(search)
-        .bind(status.map(|status| status.as_str()))
+        .bind(enabled_filter)
+        .bind(status_filter)
         .bind(per_page)
         .bind(per_page * (page - 1))
         .fetch_all(database.read())
@@ -479,6 +527,7 @@ impl JoinedProxy {
             flags: proxy.flags,
             advanced_config: proxy.advanced_config,
             certificate_mode: proxy.certificate_mode,
+            enabled: proxy.enabled,
             status: proxy.status,
             status_message: proxy.status_message,
             certificate_expires: proxy.certificate_expires,
@@ -523,6 +572,7 @@ pub struct ApiProxy {
     pub flags: ProxyFlags,
     pub advanced_config: String,
     pub certificate_mode: CertificateMode,
+    pub enabled: bool,
     pub status: ProxyStatus,
     pub status_message: Option<String>,
     pub certificate_expires: Option<DateTime<Utc>>,
@@ -544,4 +594,40 @@ pub struct ApiAdminProxy {
     #[schema(inline)]
     pub proxy: ApiProxy,
     pub server: ApiServerRef,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_filter_parses_and_maps_to_sql_predicates() {
+        for (raw, expected) in [
+            ("live", ProxyStatusFilter::Live),
+            ("issuing", ProxyStatusFilter::Issuing),
+            ("pending_dns", ProxyStatusFilter::PendingDns),
+            ("failed", ProxyStatusFilter::Failed),
+            ("disabled", ProxyStatusFilter::Disabled),
+        ] {
+            let parsed: ProxyStatusFilter =
+                serde_json::from_str(&format!("\"{raw}\"")).expect("valid status filter");
+            assert_eq!(parsed, expected);
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), format!("\"{raw}\""));
+        }
+        assert!(serde_json::from_str::<ProxyStatusFilter>("\"unknown\"").is_err());
+        assert_eq!(ProxyStatusFilter::Disabled.sql_filters(), (false, None));
+        assert_eq!(ProxyStatusFilter::Live.sql_filters(), (true, Some("live")));
+        assert_eq!(
+            ProxyStatusFilter::Failed.sql_filters(),
+            (true, Some("failed"))
+        );
+        assert_eq!(
+            ProxyStatusFilter::PendingDns.sql_filters(),
+            (true, Some("pending_dns"))
+        );
+        assert_eq!(
+            ProxyStatusFilter::Issuing.sql_filters(),
+            (true, Some("issuing"))
+        );
+    }
 }

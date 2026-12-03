@@ -41,6 +41,7 @@ pub fn desired(ctx: &Ctx, proxy: &Proxy, target: &target::Target) -> HostPayload
         hsts_subdomains: tls && flags.hsts && flags.hsts_subdomains,
         access_list_id: 0,
         advanced_config: nginx::compose_advanced_config(&ctx.marker(proxy.uuid), custom),
+        enabled: proxy.enabled,
     }
 }
 
@@ -84,8 +85,14 @@ pub async fn push(
 
     let host = match existing {
         None => {
-            let host = client.create_proxy_host(&desired).await?;
+            let mut host = client.create_proxy_host(&desired).await?;
             proxy.npm_proxy_host_id = i32::try_from(host.id).ok();
+            if host.enabled != desired.enabled {
+                client
+                    .set_proxy_host_enabled(host.id, desired.enabled)
+                    .await?;
+                host.enabled = desired.enabled;
+            }
             host
         }
         Some(host) => {
@@ -95,9 +102,11 @@ pub async fn push(
             } else {
                 host
             };
-            if !host.enabled {
-                client.set_proxy_host_enabled(host.id, true).await?;
-                host.enabled = true;
+            if host.enabled != desired.enabled {
+                client
+                    .set_proxy_host_enabled(host.id, desired.enabled)
+                    .await?;
+                host.enabled = desired.enabled;
             }
             host
         }

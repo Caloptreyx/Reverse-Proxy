@@ -37,9 +37,13 @@ async fn pass(state: &shared::State) -> Result<(), anyhow::Error> {
 }
 
 async fn process(ctx: &Ctx, client: &NpmClient, uuid: uuid::Uuid) {
-    // re-read from primary: a route may have changed or deleted the proxy meanwhile
+    // re-read from primary: a route may have changed, disabled or deleted the proxy meanwhile
     let mut proxy = match Proxy::by_uuid_write(ctx.db(), uuid).await {
-        Ok(Some(proxy)) if proxy.next_attempt.is_some_and(|at| at <= Utc::now()) => proxy,
+        Ok(Some(proxy))
+            if proxy.enabled && proxy.next_attempt.is_some_and(|at| at <= Utc::now()) =>
+        {
+            proxy
+        }
         Ok(_) => return,
         Err(err) => {
             tracing::warn!(proxy = %uuid, "failed to load proxy: {err:?}");
@@ -85,12 +89,14 @@ async fn step(
                 Some(certificate) => {
                     proxy.certificate_expires = certificate.expires_at();
                     let now = Utc::now();
+                    let force_renew = proxy.status_message.as_deref()
+                        == Some(certificates::RENEWAL_REQUESTED_MESSAGE);
                     let state = certificates::expiry_state(
                         proxy.certificate_expires,
                         now,
                         ctx.settings.warning_window(),
                     );
-                    if matches!(state, certificates::ExpiryState::Valid) {
+                    if matches!(state, certificates::ExpiryState::Valid) && !force_renew {
                         proxy.set_status(ProxyStatus::Live, None);
                     } else if certificate.is_letsencrypt()
                         && proxy.certificate_owned
@@ -106,6 +112,9 @@ async fn step(
                                     && f.certificate_id() == Some(cert_id)
                         ) {
                             return Ok(StepOutcome::Abort);
+                        }
+                        if let Some(fresh) = fresh {
+                            proxy.enabled = fresh.enabled;
                         }
                         if renewed {
                             proxy.issue_attempts = 0;
@@ -139,7 +148,13 @@ async fn step(
                                     );
                                 }
                                 certificates::ExpiryState::Valid => {
-                                    proxy.set_status(ProxyStatus::Live, None);
+                                    proxy.set_status(
+                                        ProxyStatus::Live,
+                                        force_renew.then(|| {
+                                            "Certificate renewal failed — existing certificate is still valid."
+                                                .to_string()
+                                        }),
+                                    );
                                 }
                             }
                         }
@@ -230,6 +245,7 @@ async fn step(
                 proxy.flags = fresh.flags;
                 proxy.advanced_config = fresh.advanced_config;
                 proxy.certificate_mode = fresh.certificate_mode;
+                proxy.enabled = fresh.enabled;
                 if fresh.npm_proxy_host_id.is_some() {
                     proxy.npm_proxy_host_id = fresh.npm_proxy_host_id;
                 }

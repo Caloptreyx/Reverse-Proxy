@@ -97,6 +97,25 @@ pub async fn resolve_domain(
     Ok(resolved)
 }
 
+/// Validates a custom domain for a live DNS preflight check: syntax, allowed
+/// suffixes, blocked patterns, and panel host protection.
+pub async fn validate_custom_domain_for_dns(
+    ctx: &Ctx,
+    raw_domain: &str,
+) -> Result<String, anyhow::Error> {
+    let fqdn = domain::validate_domain(raw_domain).map_err(invalid)?;
+    domain::domain_allowed(&fqdn, &ctx.settings.allowed_suffixes, &ctx.settings.blocked())
+        .map_err(invalid)?;
+
+    if let Some(panel_host) = panel_host(ctx).await
+        && domain::is_under(&fqdn, &panel_host)
+    {
+        return Err(invalid("this domain belongs to the panel itself"));
+    }
+
+    Ok(fqdn)
+}
+
 async fn panel_host(ctx: &Ctx) -> Option<String> {
     let settings = ctx.state.settings.get().await.ok()?;
     reqwest::Url::parse(&settings.app.url)

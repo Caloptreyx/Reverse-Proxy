@@ -195,6 +195,10 @@ pub struct HostPayload {
     pub hsts_subdomains: bool,
     pub access_list_id: i64,
     pub advanced_config: String,
+    /// Desired enable state, toggled via NPM's dedicated `/enable` and
+    /// `/disable` endpoints rather than the create/update JSON body.
+    #[serde(skip_serializing)]
+    pub enabled: bool,
 }
 
 impl HostPayload {
@@ -237,7 +241,7 @@ impl HostPayload {
             "advanced_config",
             host.advanced_config.trim() != self.advanced_config.trim(),
         );
-        check("enabled", !host.enabled);
+        check("enabled", host.enabled != self.enabled);
 
         if server.is_npmplus() {
             fields.retain(|name| !NPMPLUS_UNSUPPORTED.contains(name));
@@ -266,6 +270,7 @@ mod tests {
             hsts_subdomains: false,
             access_list_id: 0,
             advanced_config: "# marker".into(),
+            enabled: true,
         }
     }
 
@@ -285,7 +290,7 @@ mod tests {
             "hsts_enabled": payload.hsts_enabled,
             "hsts_subdomains": payload.hsts_subdomains,
             "advanced_config": format!("{}\n", payload.advanced_config),
-            "enabled": true,
+            "enabled": payload.enabled,
             "meta": {"nginx_online": true, "nginx_err": null},
         }))
         .unwrap()
@@ -303,6 +308,30 @@ mod tests {
     fn identical_host_has_no_drift() {
         let payload = payload();
         assert!(payload.drift(&host_from(&payload), &npm()).is_empty());
+    }
+
+    #[test]
+    fn disabled_host_matches_disabled_desired_and_detects_mismatch() {
+        let mut desired = payload();
+        desired.enabled = false;
+
+        // `enabled` is toggled via `/enable` & `/disable` endpoints, never serialized in body.
+        assert!(desired.body(&npm()).unwrap().get("enabled").is_none());
+        assert!(desired.body(&Server::NpmPlus(None)).unwrap().get("enabled").is_none());
+
+        let disabled_host = host_from(&desired);
+        assert!(!disabled_host.enabled);
+        assert!(desired.drift(&disabled_host, &npm()).is_empty());
+        assert!(desired.drift(&disabled_host, &Server::NpmPlus(None)).is_empty());
+
+        // If NPM host was manually re-enabled, drift catches it so sync/reconcile disables it.
+        let mut manually_enabled = disabled_host;
+        manually_enabled.enabled = true;
+        assert_eq!(desired.drift(&manually_enabled, &npm()), vec!["enabled"]);
+        assert_eq!(
+            desired.drift(&manually_enabled, &Server::NpmPlus(None)),
+            vec!["enabled"]
+        );
     }
 
     #[test]

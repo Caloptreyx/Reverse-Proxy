@@ -1,12 +1,16 @@
 //! Proxy lifecycle: create, update, delete, retry and reactions to panel
 //! events.
 use super::{
-    Ctx, certificates, hosts, invalid, is_rejection, managed, upstream,
+    Ctx, certificates, hosts, invalid, is_rejection, managed, upstream, user_error,
     validate::{self, DomainRequest, FlagsInput},
     wake_worker,
 };
-use crate::db::{CertificateMode, CleanupJob, NewProxy, Proxy, ProxyFlags, ProxyStatus};
-use chrono::Utc;
+use crate::{
+    db::{CertificateMode, CleanupJob, Issuance, NewProxy, Proxy, ProxyFlags, ProxyStatus},
+    rules::backoff,
+};
+use axum::http::StatusCode;
+use chrono::{DateTime, Utc};
 use shared::models::{server::Server, server_allocation::ServerAllocation};
 use sqlx::types::Json;
 use uuid::Uuid;
@@ -28,6 +32,7 @@ pub struct UpdateInput<'a> {
     pub certificate_mode: Option<&'a str>,
     pub custom_certificate: Option<certificates::CustomCertificate<'a>>,
     pub advanced_config: Option<&'a str>,
+    pub enabled: Option<bool>,
 }
 
 async fn verify_allocation(
@@ -154,8 +159,13 @@ pub async fn update(
 ) -> Result<(Proxy, Option<String>), anyhow::Error> {
     let client = ctx.client()?;
 
+    let was_enabled = proxy.enabled;
+    if let Some(enabled) = input.enabled {
+        proxy.enabled = enabled;
+    }
+
     let lost_port = proxy.allocation_uuid.is_none();
-    if lost_port && input.allocation_uuid.is_none() {
+    if lost_port && input.allocation_uuid.is_none() && proxy.enabled {
         return Err(invalid("choose a new port for this proxy"));
     }
 
@@ -213,13 +223,22 @@ pub async fn update(
 
     // a proxy that got its port back is live again when it has a
     // certificate or needs none, otherwise it goes back to the worker - as
-    // does one that just switched to Let's Encrypt. Plain edits keep the
-    // retry schedule.
+    // does one that just switched to Let's Encrypt or was just re-enabled
+    // without a certificate. Plain edits keep the retry schedule.
+    let re_enabled = !was_enabled && proxy.enabled;
     let needs_certificate = proxy.certificate_mode != CertificateMode::Http;
-    if lost_port && (proxy.certificate_id().is_some() || !needs_certificate) {
+    if lost_port && proxy.allocation_uuid.is_some() && (proxy.certificate_id().is_some() || !needs_certificate) {
         proxy.set_status(ProxyStatus::Live, None);
-    } else if (lost_port || switched_to_letsencrypt) && proxy.certificate_id().is_none() {
+    } else if proxy.enabled
+        && proxy.allocation_uuid.is_some()
+        && (lost_port || switched_to_letsencrypt || re_enabled)
+        && proxy.certificate_id().is_none()
+        && proxy.certificate_mode == CertificateMode::Letsencrypt
+    {
+        proxy.issue_attempts = 0;
         proxy.schedule_now(ProxyStatus::Issuing, None);
+        wake_worker();
+    } else if re_enabled && proxy.next_attempt.is_some_and(|at| at <= Utc::now()) {
         wake_worker();
     }
 
@@ -249,6 +268,42 @@ pub async fn update(
     Ok((proxy, warning))
 }
 
+pub async fn set_enabled(
+    ctx: &Ctx,
+    mut proxy: Proxy,
+    enabled: bool,
+) -> Result<(Proxy, Option<String>), anyhow::Error> {
+    let client = ctx.client()?;
+    let was_enabled = proxy.enabled;
+    proxy.enabled = enabled;
+
+    let re_enabled = !was_enabled && proxy.enabled;
+    if re_enabled && proxy.allocation_uuid.is_some() {
+        if proxy.certificate_mode == CertificateMode::Letsencrypt && proxy.certificate_id().is_none() {
+            proxy.issue_attempts = 0;
+            proxy.schedule_now(ProxyStatus::Issuing, None);
+            wake_worker();
+        } else if proxy.next_attempt.is_some_and(|at| at <= Utc::now()) {
+            wake_worker();
+        }
+    }
+
+    let mut warning = None;
+    match hosts::push(ctx, &client, &mut proxy).await {
+        Ok(_) => {}
+        Err(err) if is_rejection(&err) => return Err(upstream(err)),
+        Err(err) => {
+            warning = Some(format!(
+                "Saved, but the proxy manager could not be reached ({}). The change is applied on the next sync.",
+                crate::npm::readable_error(&err)
+            ));
+        }
+    }
+
+    proxy.save(ctx.db()).await?;
+    Ok((proxy, warning))
+}
+
 pub async fn delete(ctx: &Ctx, proxy: &Proxy) -> Result<(), anyhow::Error> {
     hosts::remove_remote(ctx, proxy).await;
     proxy.delete(ctx.db()).await?;
@@ -259,6 +314,9 @@ pub async fn delete(ctx: &Ctx, proxy: &Proxy) -> Result<(), anyhow::Error> {
 pub const RETRY_COOLDOWN_MINUTES: i64 = 10;
 
 pub async fn retry(ctx: &Ctx, mut proxy: Proxy, enforce_cooldown: bool) -> Result<Proxy, anyhow::Error> {
+    if !proxy.enabled {
+        return Err(invalid("enable this proxy before retrying it"));
+    }
     if proxy.status == ProxyStatus::Live {
         return Err(invalid("this proxy is already live"));
     }
@@ -294,6 +352,108 @@ pub async fn retry(ctx: &Ctx, mut proxy: Proxy, enforce_cooldown: bool) -> Resul
     proxy.save(ctx.db()).await?;
     wake_worker();
     Ok(proxy)
+}
+
+/// Checks whether a proxy is eligible for an explicit Let's Encrypt renewal.
+pub fn check_renew_eligibility(
+    proxy: &Proxy,
+    allow_letsencrypt: bool,
+) -> Result<(), &'static str> {
+    if !proxy.enabled {
+        return Err("enable this proxy before renewing its certificate");
+    }
+    if proxy.allocation_uuid.is_none() {
+        return Err("choose a port for this proxy first");
+    }
+    if proxy.certificate_mode != CertificateMode::Letsencrypt {
+        return Err("only Let's Encrypt certificates can be renewed automatically");
+    }
+    if !allow_letsencrypt {
+        return Err("let's encrypt certificates are disabled");
+    }
+    if proxy.certificate_id().is_none() {
+        return Err("this proxy does not have a certificate yet — use retry instead");
+    }
+    if !proxy.certificate_owned {
+        return Err("this proxy uses a shared certificate managed outside this proxy");
+    }
+    Ok(())
+}
+
+/// Schedules an immediate Let's Encrypt renewal via the worker, respecting the
+/// shared Let's Encrypt issuance rate-limit ledger.
+pub async fn renew(ctx: &Ctx, mut proxy: Proxy) -> Result<Proxy, anyhow::Error> {
+    check_renew_eligibility(&proxy, ctx.settings.allow_letsencrypt).map_err(invalid)?;
+
+    let now = Utc::now();
+    let (hour, week) = Issuance::windows(ctx.db(), &proxy.domain).await?;
+    if let Some(at) = backoff::rate_limit_next_attempt(
+        now,
+        &hour,
+        &week,
+        backoff::MAX_ISSUANCES_PER_HOUR,
+        backoff::MAX_ISSUANCES_PER_DOMAIN_PER_WEEK,
+    ) {
+        return Err(user_error(
+            format!(
+                "Let's Encrypt rate-limit reached — next renewal attempt allowed at {}",
+                at.format("%Y-%m-%d %H:%M UTC")
+            ),
+            StatusCode::TOO_MANY_REQUESTS,
+        ));
+    }
+
+    proxy.issue_attempts = 0;
+    proxy.schedule_now(
+        ProxyStatus::Issuing,
+        Some(certificates::RENEWAL_REQUESTED_MESSAGE.to_string()),
+    );
+    proxy.save(ctx.db()).await?;
+    wake_worker();
+    Ok(proxy)
+}
+
+/// Whether a proxy should be reset by the admin bulk retry-failed action.
+pub fn is_bulk_retry_eligible(proxy: &Proxy, now: DateTime<Utc>) -> bool {
+    if !proxy.enabled {
+        return false;
+    }
+    if !matches!(proxy.status, ProxyStatus::Failed | ProxyStatus::PendingDns) {
+        return false;
+    }
+    if proxy.allocation_uuid.is_none() {
+        return false;
+    }
+    if proxy.certificate_mode == CertificateMode::Custom
+        && (proxy.certificate_id().is_none()
+            || proxy.certificate_expires.is_some_and(|at| at <= now))
+    {
+        return false;
+    }
+    true
+}
+
+/// Resets all eligible enabled failed/pending proxies for immediate retry.
+pub async fn retry_all_failed(ctx: &Ctx) -> Result<usize, anyhow::Error> {
+    let now = Utc::now();
+    let candidates = Proxy::all_retryable_candidates(ctx.db()).await?;
+    let mut retried = 0usize;
+
+    for mut proxy in candidates {
+        if !is_bulk_retry_eligible(&proxy, now) {
+            continue;
+        }
+        proxy.issue_attempts = 0;
+        proxy.schedule_now(ProxyStatus::Issuing, None);
+        proxy.save(ctx.db()).await?;
+        retried += 1;
+    }
+
+    if retried > 0 {
+        wake_worker();
+    }
+
+    Ok(retried)
 }
 
 // --- panel events ---
@@ -335,4 +495,122 @@ pub async fn on_server_transferred(ctx: &Ctx, server_uuid: Uuid) -> Result<(), a
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_proxy() -> Proxy {
+        Proxy {
+            uuid: Uuid::new_v4(),
+            server_uuid: Uuid::new_v4(),
+            allocation_uuid: Some(Uuid::new_v4()),
+            domain: "play.example.com".into(),
+            managed_domain_uuid: None,
+            managed_name: None,
+            managed_dns_records: Json(Vec::new()),
+            forward_scheme: "http".into(),
+            flags: ProxyFlags {
+                websockets: true,
+                caching: false,
+                http2: true,
+                hsts: false,
+                hsts_subdomains: false,
+                force_https: true,
+                block_exploits: true,
+            },
+            advanced_config: String::new(),
+            certificate_mode: CertificateMode::Letsencrypt,
+            enabled: true,
+            status: ProxyStatus::Live,
+            status_message: None,
+            npm_proxy_host_id: Some(1),
+            npm_certificate_id: Some(10),
+            certificate_owned: true,
+            certificate_expires: Some(Utc::now() + chrono::Duration::days(10)),
+            issue_attempts: 0,
+            last_attempt: None,
+            next_attempt: None,
+            last_synced: None,
+            created: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn renew_eligibility_checks_all_preconditions() {
+        let base = sample_proxy();
+        assert!(check_renew_eligibility(&base, true).is_ok());
+        assert!(check_renew_eligibility(&base, false).is_err());
+
+        let mut disabled = base.clone();
+        disabled.enabled = false;
+        assert!(check_renew_eligibility(&disabled, true).is_err());
+
+        let mut no_port = base.clone();
+        no_port.allocation_uuid = None;
+        assert!(check_renew_eligibility(&no_port, true).is_err());
+
+        let mut custom = base.clone();
+        custom.certificate_mode = CertificateMode::Custom;
+        assert!(check_renew_eligibility(&custom, true).is_err());
+
+        let mut http = base.clone();
+        http.certificate_mode = CertificateMode::Http;
+        assert!(check_renew_eligibility(&http, true).is_err());
+
+        let mut no_cert = base.clone();
+        no_cert.npm_certificate_id = None;
+        assert!(check_renew_eligibility(&no_cert, true).is_err());
+
+        let mut shared_cert = base;
+        shared_cert.certificate_owned = false;
+        assert!(check_renew_eligibility(&shared_cert, true).is_err());
+    }
+
+    #[test]
+    fn bulk_retry_eligibility_filters_accurately() {
+        let now = Utc::now();
+        let mut failed_le = sample_proxy();
+        failed_le.status = ProxyStatus::Failed;
+        assert!(is_bulk_retry_eligible(&failed_le, now));
+
+        let mut pending_dns = sample_proxy();
+        pending_dns.status = ProxyStatus::PendingDns;
+        assert!(is_bulk_retry_eligible(&pending_dns, now));
+
+        // Live and Issuing proxies are not reset by bulk retry-failed
+        let live = sample_proxy();
+        assert!(!is_bulk_retry_eligible(&live, now));
+
+        let mut issuing = sample_proxy();
+        issuing.status = ProxyStatus::Issuing;
+        assert!(!is_bulk_retry_eligible(&issuing, now));
+
+        // Disabled or port-less proxies are skipped
+        let mut disabled = failed_le.clone();
+        disabled.enabled = false;
+        assert!(!is_bulk_retry_eligible(&disabled, now));
+
+        let mut no_alloc = failed_le.clone();
+        no_alloc.allocation_uuid = None;
+        assert!(!is_bulk_retry_eligible(&no_alloc, now));
+
+        // Custom cert proxies with missing or expired cert cannot be auto-retried
+        let mut custom_expired = failed_le.clone();
+        custom_expired.certificate_mode = CertificateMode::Custom;
+        custom_expired.certificate_expires = Some(now - chrono::Duration::days(1));
+        assert!(!is_bulk_retry_eligible(&custom_expired, now));
+
+        let mut custom_missing = failed_le.clone();
+        custom_missing.certificate_mode = CertificateMode::Custom;
+        custom_missing.npm_certificate_id = None;
+        assert!(!is_bulk_retry_eligible(&custom_missing, now));
+
+        // Custom cert proxy with valid cert that failed due to transient NPM error IS retryable
+        let mut custom_valid = failed_le;
+        custom_valid.certificate_mode = CertificateMode::Custom;
+        custom_valid.certificate_expires = Some(now + chrono::Duration::days(30));
+        assert!(is_bulk_retry_eligible(&custom_valid, now));
+    }
 }

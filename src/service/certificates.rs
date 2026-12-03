@@ -7,7 +7,89 @@ use crate::{
     rules::{backoff, forward, marker},
 };
 use chrono::{DateTime, Utc};
-use std::{collections::HashSet, net::IpAddr};
+use serde::Serialize;
+use std::{collections::HashSet, net::IpAddr, time::Duration};
+use utoipa::ToSchema;
+
+/// Status message marker set when an explicit certificate renewal is requested.
+pub const RENEWAL_REQUESTED_MESSAGE: &str = "Certificate renewal requested";
+
+/// Result of a live DNS preflight check against `settings.dns_target`.
+#[derive(ToSchema, Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct DnsCheckResult {
+    pub domain: String,
+    pub expected_target: Option<String>,
+    pub resolved_ips: Vec<String>,
+    pub matches: bool,
+    pub message: String,
+}
+
+/// Formats a live DNS preflight check from resolved domain and target IPs.
+pub fn format_dns_check(
+    domain: &str,
+    expected_target: Option<&str>,
+    resolved: &[IpAddr],
+    target_ips: &[IpAddr],
+) -> DnsCheckResult {
+    let resolved_ips: Vec<String> = resolved.iter().map(|ip| ip.to_string()).collect();
+
+    let Some(target) = expected_target else {
+        return DnsCheckResult {
+            domain: domain.to_string(),
+            expected_target: None,
+            resolved_ips,
+            matches: false,
+            message: "DNS preflight is not configured — an administrator has not set a DNS target."
+                .to_string(),
+        };
+    };
+
+    match forward::compare_preflight(domain, resolved, target_ips) {
+        forward::PreflightCheck::Pass => DnsCheckResult {
+            domain: domain.to_string(),
+            expected_target: Some(target.to_string()),
+            resolved_ips,
+            matches: true,
+            message: format!("DNS points to {target} — ready for Let's Encrypt!"),
+        },
+        forward::PreflightCheck::Fail(reason) => DnsCheckResult {
+            domain: domain.to_string(),
+            expected_target: Some(target.to_string()),
+            resolved_ips,
+            matches: false,
+            message: reason,
+        },
+        forward::PreflightCheck::TargetUnresolved => DnsCheckResult {
+            domain: domain.to_string(),
+            expected_target: Some(target.to_string()),
+            resolved_ips,
+            matches: false,
+            message: format!(
+                "Could not resolve the configured DNS target `{target}` right now — please try again later."
+            ),
+        },
+    }
+}
+
+/// Runs a live DNS lookup for `domain` and compares it against `settings.dns_target`.
+pub async fn check_dns(ctx: &Ctx, domain: &str) -> DnsCheckResult {
+    let expected_target = ctx.settings.dns_target();
+    let resolved = lookup_bounded(domain).await;
+    let target_ips = match expected_target {
+        Some(target) => match forward::target_as_ip(target) {
+            Some(ip) => vec![ip],
+            None => lookup_bounded(target).await,
+        },
+        None => Vec::new(),
+    };
+    format_dns_check(domain, expected_target, &resolved, &target_ips)
+}
+
+async fn lookup_bounded(host: &str) -> Vec<IpAddr> {
+    tokio::time::timeout(Duration::from_secs(5), lookup(host))
+        .await
+        .unwrap_or_default()
+}
 
 pub struct CustomCertificate<'a> {
     pub certificate: &'a str,
@@ -448,5 +530,53 @@ mod tests {
         // If only owned/custom certs exist, nothing is reused
         let none = select_reusable(&certs[..4], "inst1", &owned_ids, "app.example.com", valid_until);
         assert!(none.is_none());
+    }
+
+    #[test]
+    fn format_dns_check_handles_match_mismatch_unresolved_and_unconfigured() {
+        let target_ip: IpAddr = "203.0.113.10".parse().unwrap();
+        let other_ip: IpAddr = "198.51.100.20".parse().unwrap();
+
+        let ok = format_dns_check(
+            "play.example.com",
+            Some("proxy.example.com"),
+            &[target_ip],
+            &[target_ip],
+        );
+        assert!(ok.matches);
+        assert_eq!(ok.expected_target.as_deref(), Some("proxy.example.com"));
+        assert_eq!(ok.resolved_ips, vec!["203.0.113.10"]);
+        assert!(ok.message.contains("proxy.example.com"));
+
+        let mismatch = format_dns_check(
+            "play.example.com",
+            Some("203.0.113.10"),
+            &[other_ip],
+            &[target_ip],
+        );
+        assert!(!mismatch.matches);
+        assert_eq!(mismatch.resolved_ips, vec!["198.51.100.20"]);
+        assert!(mismatch.message.contains("198.51.100.20"));
+        assert!(mismatch.message.contains("203.0.113.10"));
+
+        let missing = format_dns_check("play.example.com", Some("203.0.113.10"), &[], &[target_ip]);
+        assert!(!missing.matches);
+        assert!(missing.resolved_ips.is_empty());
+        assert!(missing.message.contains("does not resolve"));
+
+        let target_unresolved = format_dns_check(
+            "play.example.com",
+            Some("bad.target.invalid"),
+            &[other_ip],
+            &[],
+        );
+        assert!(!target_unresolved.matches);
+        assert!(target_unresolved.message.contains("bad.target.invalid"));
+
+        let unconfigured = format_dns_check("play.example.com", None, &[other_ip], &[]);
+        assert!(!unconfigured.matches);
+        assert!(unconfigured.expected_target.is_none());
+        assert_eq!(unconfigured.resolved_ips, vec!["198.51.100.20"]);
+        assert!(unconfigured.message.to_lowercase().contains("not configured"));
     }
 }

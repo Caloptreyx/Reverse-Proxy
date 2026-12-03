@@ -258,8 +258,13 @@ pub async fn fix(ctx: &Ctx, client: &NpmClient, id: &str) -> Result<(), anyhow::
             proxy.detach_certificate();
             match proxy.certificate_mode {
                 CertificateMode::Letsencrypt => {
-                    proxy.schedule_now(ProxyStatus::Issuing, None);
-                    wake_worker();
+                    if proxy.enabled {
+                        proxy.schedule_now(ProxyStatus::Issuing, None);
+                        wake_worker();
+                    } else {
+                        proxy.set_status(ProxyStatus::Issuing, None);
+                        proxy.next_attempt = None;
+                    }
                 }
                 CertificateMode::Custom => proxy.set_status(
                     ProxyStatus::Failed,
@@ -321,13 +326,14 @@ mod tests {
             hsts_subdomains: false,
             access_list_id: 0,
             advanced_config: marker::build_marker(INSTANCE, proxy),
+            enabled: true,
         }
     }
 
     fn host(id: i64, payload: &HostPayload) -> NpmProxyHost {
         let mut value = serde_json::to_value(payload).unwrap();
         value["id"] = id.into();
-        value["enabled"] = true.into();
+        value["enabled"] = payload.enabled.into();
         serde_json::from_value(value).unwrap()
     }
 
@@ -451,5 +457,39 @@ mod tests {
         entry.certificate_id = Some(5);
         let items = diff(INSTANCE, &npm(), &[entry], &[], &[], &HashSet::new());
         assert_eq!(items[0].id, format!("missing_certificate:{uuid}"));
+    }
+
+    #[test]
+    fn disabled_proxy_in_sync_is_not_drift_and_reenabled_is_drift() {
+        let uuid = Uuid::new_v4();
+        let mut desired = payload("paused.example.com", uuid, 8080);
+        desired.enabled = false;
+
+        let disabled_host = host(1, &desired);
+        assert!(
+            diff(
+                INSTANCE,
+                &npm(),
+                &[expected(uuid, Some(1), Some(desired.clone()))],
+                std::slice::from_ref(&disabled_host),
+                &[],
+                &HashSet::new(),
+            )
+            .is_empty()
+        );
+
+        let mut drifted_host = disabled_host;
+        drifted_host.enabled = true;
+        let items = diff(
+            INSTANCE,
+            &npm(),
+            &[expected(uuid, Some(1), Some(desired))],
+            &[drifted_host],
+            &[],
+            &HashSet::new(),
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, format!("drift:{uuid}"));
+        assert_eq!(items[0].kind, ReconcileKind::Drift(vec!["enabled".into()]));
     }
 }

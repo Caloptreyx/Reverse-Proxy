@@ -47,6 +47,7 @@ mod list {
         allow_custom_nginx: bool,
         /// Where users point their DNS; empty when unset.
         dns_target: String,
+        certificate_warning_days: u32,
         defaults: ProxyDefaults,
         managed_domains: Vec<ManagedDomain>,
     }
@@ -100,6 +101,7 @@ mod list {
                 allow_custom_certificates: settings.allow_custom_certificates,
                 allow_custom_nginx: settings.allow_custom_nginx,
                 dns_target: settings.dns_target().unwrap_or_default().to_string(),
+                certificate_warning_days: settings.certificate_warning_days,
                 defaults: settings.defaults.clone(),
                 managed_domains,
             },
@@ -288,6 +290,8 @@ mod update {
         intermediate_certificate: Option<String>,
         #[garde(length(chars, max = 4096))]
         advanced_config: Option<String>,
+        #[garde(skip)]
+        enabled: Option<bool>,
     }
 
     #[derive(ToSchema, Serialize)]
@@ -335,6 +339,7 @@ mod update {
                     data.intermediate_certificate.as_deref(),
                 )?,
                 advanced_config: data.advanced_config.as_deref(),
+                enabled: data.enabled,
             },
         )
         .await?;
@@ -349,6 +354,7 @@ mod update {
                     "forward_scheme": proxy.forward_scheme,
                     "flags": proxy.flags,
                     "certificate_mode": proxy.certificate_mode,
+                    "enabled": proxy.enabled,
                     "certificate_uploaded": data.certificate.is_some(),
                     "advanced_config_changed": data.advanced_config.is_some(),
                 }),
@@ -458,12 +464,189 @@ mod retry {
     }
 }
 
+mod check_dns {
+    use crate::service::{
+        Ctx,
+        certificates::{self, DnsCheckResult},
+        validate,
+    };
+    use garde::Validate;
+    use serde::Deserialize;
+    use shared::{
+        ApiError, GetState,
+        models::{
+            server::GetServer,
+            user::{GetPermissionManager, GetUser},
+        },
+        response::{ApiResponse, ApiResponseResult},
+    };
+    use utoipa::ToSchema;
+
+    #[derive(ToSchema, Validate, Deserialize)]
+    pub struct Payload {
+        #[garde(length(chars, min = 1, max = 253))]
+        domain: String,
+    }
+
+    #[utoipa::path(post, path = "/check-dns", responses(
+        (status = OK, body = inline(DnsCheckResult)),
+        (status = BAD_REQUEST, body = ApiError),
+        (status = TOO_MANY_REQUESTS, body = ApiError),
+    ), params(("server" = uuid::Uuid, description = "The server ID")), request_body = inline(Payload))]
+    pub async fn route(
+        state: GetState,
+        permissions: GetPermissionManager,
+        user: GetUser,
+        _server: GetServer,
+        shared::Payload(data): shared::Payload<Payload>,
+    ) -> ApiResponseResult {
+        if let Some(response) = crate::routes::validation_error(&data) {
+            return response.ok();
+        }
+        permissions
+            .has_server_permission("proxies.create")
+            .or_else(|_| permissions.has_server_permission("proxies.update"))?;
+
+        state
+            .cache
+            .ratelimit(
+                "dev.caloptreyx.reverseproxy:check-dns",
+                20,
+                60,
+                user.uuid.to_string(),
+            )
+            .await?;
+
+        let ctx = Ctx::load(&state).await?;
+        let fqdn = validate::validate_custom_domain_for_dns(&ctx, &data.domain).await?;
+        let result = certificates::check_dns(&ctx, &fqdn).await;
+
+        ApiResponse::new_serialized(result).ok()
+    }
+}
+
+mod test_upstream {
+    use crate::service::{
+        Ctx,
+        target::{self, UpstreamTestResult},
+    };
+    use axum::extract::Path;
+    use shared::{
+        ApiError, GetState,
+        models::{
+            server::GetServer,
+            user::{GetPermissionManager, GetUser},
+        },
+        response::{ApiResponse, ApiResponseResult},
+    };
+
+    #[utoipa::path(post, path = "/{proxy}/test", responses(
+        (status = OK, body = inline(UpstreamTestResult)),
+        (status = BAD_REQUEST, body = ApiError),
+        (status = NOT_FOUND, body = ApiError),
+        (status = TOO_MANY_REQUESTS, body = ApiError),
+    ), params(
+        ("server" = uuid::Uuid, description = "The server ID"),
+        ("proxy" = uuid::Uuid, description = "The proxy ID"),
+    ))]
+    pub async fn route(
+        state: GetState,
+        permissions: GetPermissionManager,
+        user: GetUser,
+        server: GetServer,
+        Path((_server, proxy_uuid)): Path<(String, uuid::Uuid)>,
+    ) -> ApiResponseResult {
+        permissions
+            .has_server_permission("proxies.read")
+            .or_else(|_| permissions.has_server_permission("proxies.update"))?;
+
+        state
+            .cache
+            .ratelimit(
+                "dev.caloptreyx.reverseproxy:test-upstream",
+                10,
+                60,
+                user.uuid.to_string(),
+            )
+            .await?;
+
+        let proxy = super::find_proxy(&state, &server, proxy_uuid).await?;
+        let ctx = Ctx::load(&state).await?;
+        let result = target::test_upstream(&ctx, &proxy).await?;
+
+        ApiResponse::new_serialized(result).ok()
+    }
+}
+
+mod renew {
+    use crate::service::{Ctx, lifecycle};
+    use axum::extract::Path;
+    use serde::Serialize;
+    use shared::{
+        ApiError, GetState,
+        models::{
+            server::{GetServer, GetServerActivityLogger},
+            user::{GetPermissionManager, GetUser},
+        },
+        response::{ApiResponse, ApiResponseResult},
+    };
+    use utoipa::ToSchema;
+
+    #[derive(ToSchema, Serialize)]
+    struct Response {}
+
+    #[utoipa::path(post, path = "/{proxy}/renew", responses(
+        (status = OK, body = inline(Response)),
+        (status = BAD_REQUEST, body = ApiError),
+        (status = NOT_FOUND, body = ApiError),
+        (status = TOO_MANY_REQUESTS, body = ApiError),
+    ), params(
+        ("server" = uuid::Uuid, description = "The server ID"),
+        ("proxy" = uuid::Uuid, description = "The proxy ID"),
+    ))]
+    pub async fn route(
+        state: GetState,
+        permissions: GetPermissionManager,
+        user: GetUser,
+        server: GetServer,
+        activity_logger: GetServerActivityLogger,
+        Path((_server, proxy_uuid)): Path<(String, uuid::Uuid)>,
+    ) -> ApiResponseResult {
+        permissions.has_server_permission("proxies.update")?;
+
+        state
+            .cache
+            .ratelimit(
+                "dev.caloptreyx.reverseproxy:renew",
+                5,
+                300,
+                user.uuid.to_string(),
+            )
+            .await?;
+
+        let proxy = super::find_proxy(&state, &server, proxy_uuid).await?;
+        let proxy = lifecycle::renew(&Ctx::load(&state).await?, proxy).await?;
+
+        activity_logger
+            .log(
+                "server:reverse-proxy.renew",
+                serde_json::json!({ "uuid": proxy.uuid, "domain": proxy.domain }),
+            )
+            .await;
+
+        ApiResponse::new_serialized(Response {}).ok()
+    }
+}
+
 pub fn router(state: &State) -> OpenApiRouter<State> {
     OpenApiRouter::new()
         .routes(routes!(list::route))
         .routes(routes!(create::route))
+        .routes(routes!(check_dns::route))
         .routes(routes!(update::route))
         .routes(routes!(delete::route))
         .routes(routes!(retry::route))
+        .routes(routes!(test_upstream::route))
+        .routes(routes!(renew::route))
         .with_state(state.clone())
 }

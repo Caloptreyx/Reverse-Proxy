@@ -503,4 +503,37 @@ mod tests {
         assert_eq!(compose_advanced_config("# m", ""), "# m");
         assert_eq!(compose_advanced_config("# m", "a 1;"), "# m\na 1;");
     }
+
+    #[test]
+    fn all_presets_pass_validation() {
+        const PRESETS: &[(&str, &str)] = &[
+            ("large_uploads", "client_max_body_size 100m;"),
+            (
+                "long_timeouts",
+                "proxy_read_timeout 300s;\nproxy_send_timeout 300s;",
+            ),
+            (
+                "disable_buffering",
+                "proxy_buffering off;\nproxy_request_buffering off;",
+            ),
+            ("cors", "add_header Access-Control-Allow-Origin * always;"),
+            (
+                "real_ip",
+                "proxy_set_header X-Real-IP $remote_addr;\nproxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
+            ),
+        ];
+        assert!(!PRESETS.is_empty());
+        let mut combined = String::new();
+        for (id, snippet) in PRESETS {
+            let validated = validate(snippet)
+                .unwrap_or_else(|err| panic!("preset `{id}` failed validation: {err}"));
+            assert!(!validated.is_empty(), "preset `{id}` must not be empty");
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(&validated);
+        }
+        // Combining all presets together must also pass validation.
+        assert!(validate(&combined).is_ok());
+    }
 }
