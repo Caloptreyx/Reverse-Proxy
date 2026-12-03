@@ -11,6 +11,9 @@ export const DOMAIN_REGEX = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.
 export const proxyStatusSchema = z.enum(['pending_dns', 'issuing', 'live', 'failed']);
 export type ProxyStatus = z.infer<typeof proxyStatusSchema>;
 
+export const proxyStatusFilterSchema = z.enum(['live', 'issuing', 'pending_dns', 'failed', 'disabled']);
+export type ProxyStatusFilter = z.infer<typeof proxyStatusFilterSchema>;
+
 export const proxyFlagsSchema = z.object({
   websockets: z.boolean(),
   caching: z.boolean(),
@@ -55,6 +58,7 @@ export const proxySchema = proxyFlagsSchema.extend({
   forwardScheme: z.enum(['http', 'https']),
   advancedConfig: z.string(),
   certificateMode: z.enum(['letsencrypt', 'custom', 'http']),
+  enabled: z.boolean(),
   status: proxyStatusSchema,
   statusMessage: z.string().nullable(),
   certificateExpires: z.coerce.date().nullable(),
@@ -85,6 +89,7 @@ export const serverProxiesSchema = z.object({
     allowCustomCertificates: z.boolean(),
     allowCustomNginx: z.boolean(),
     dnsTarget: z.string(),
+    certificateWarningDays: z.number().int().default(14),
     defaults: proxyDefaultsSchema,
     managedDomains: z.array(managedDomainSchema),
   }),
@@ -113,8 +118,26 @@ export const updateProxySchema = proxyFlagsSchema.extend(certificateInputSchema.
   allocationUuid: z.string().optional(),
   forwardScheme: z.enum(['http', 'https']),
   certificateMode: z.enum(['letsencrypt', 'custom', 'http']).optional(),
+  enabled: z.boolean().optional(),
 });
 export type UpdateProxy = z.infer<typeof updateProxySchema>;
+
+export const dnsCheckSchema = z.object({
+  domain: z.string(),
+  expectedTarget: z.string().nullable(),
+  resolvedIps: z.array(z.string()),
+  matches: z.boolean(),
+  message: z.string(),
+});
+export type DnsCheckResult = z.infer<typeof dnsCheckSchema>;
+
+export const upstreamTestSchema = z.object({
+  reachable: z.boolean(),
+  latencyMs: z.number().int().nullable(),
+  target: z.string(),
+  message: z.string(),
+});
+export type UpstreamTestResult = z.infer<typeof upstreamTestSchema>;
 
 export const extensionSettingsSchema = z.object({
   npmUrl: z.string(),
@@ -215,6 +238,29 @@ export const retryProxy = async (serverUuid: string, proxyUuid: string): Promise
   await axiosInstance.post(`${proxyClientBase(serverUuid)}/${proxyUuid}/retry`);
 };
 
+export const toggleProxy = async (
+  serverUuid: string,
+  proxyUuid: string,
+  enabled: boolean,
+): Promise<{ proxy: ReverseProxy; warning: string | null }> => {
+  const { data } = await axiosInstance.patch(`${proxyClientBase(serverUuid)}/${proxyUuid}`, { enabled });
+  return { proxy: parseFromApi(proxySchema, data.proxy), warning: data.warning ?? null };
+};
+
+export const checkProxyDns = async (serverUuid: string, domain: string): Promise<DnsCheckResult> => {
+  const { data } = await axiosInstance.post(`${proxyClientBase(serverUuid)}/check-dns`, { domain });
+  return parseFromApi(dnsCheckSchema, data);
+};
+
+export const testProxyUpstream = async (serverUuid: string, proxyUuid: string): Promise<UpstreamTestResult> => {
+  const { data } = await axiosInstance.post(`${proxyClientBase(serverUuid)}/${proxyUuid}/test`);
+  return parseFromApi(upstreamTestSchema, data);
+};
+
+export const renewProxy = async (serverUuid: string, proxyUuid: string): Promise<void> => {
+  await axiosInstance.post(`${proxyClientBase(serverUuid)}/${proxyUuid}/renew`);
+};
+
 // admin
 
 export const getSettings = async (): Promise<{ settings: ExtensionSettings; hasNpmSecret: boolean }> => {
@@ -246,16 +292,37 @@ export const testConnection = async (overrides: {
 export const getAdminProxies = async (
   page: number,
   search: string,
-  status: ProxyStatus | null,
-): Promise<{ proxies: Pagination<AdminProxy>; failing: number }> => {
+  status: ProxyStatusFilter | null,
+): Promise<{ proxies: Pagination<AdminProxy>; failing: number; certificateWarningDays: number }> => {
   const { data } = await axiosInstance.get(`${PROXY_ADMIN_BASE}/proxies`, {
     params: { page, search: search || undefined, status: status ?? undefined },
   });
-  return { proxies: parsePaginationFromApi(adminProxySchema, data.proxies), failing: data.failing };
+  return {
+    proxies: parsePaginationFromApi(adminProxySchema, data.proxies),
+    failing: data.failing,
+    certificateWarningDays: data.certificate_warning_days ?? 14,
+  };
 };
 
 export const retryAdminProxy = async (proxyUuid: string): Promise<void> => {
   await axiosInstance.post(`${PROXY_ADMIN_BASE}/proxies/${proxyUuid}/retry`);
+};
+
+export const retryAllFailedAdminProxies = async (): Promise<{ retried: number }> => {
+  const { data } = await axiosInstance.post(`${PROXY_ADMIN_BASE}/proxies/retry-failed`);
+  return { retried: data.retried };
+};
+
+export const toggleAdminProxy = async (
+  proxyUuid: string,
+  enabled: boolean,
+): Promise<{ proxy: AdminProxy; warning: string | null }> => {
+  const { data } = await axiosInstance.patch(`${PROXY_ADMIN_BASE}/proxies/${proxyUuid}/toggle`, { enabled });
+  return { proxy: parseFromApi(adminProxySchema, data.proxy), warning: data.warning ?? null };
+};
+
+export const renewAdminProxy = async (proxyUuid: string): Promise<void> => {
+  await axiosInstance.post(`${PROXY_ADMIN_BASE}/proxies/${proxyUuid}/renew`);
 };
 
 export const deleteAdminProxy = async (proxyUuid: string): Promise<void> => {

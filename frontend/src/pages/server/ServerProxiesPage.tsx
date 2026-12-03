@@ -27,9 +27,11 @@ export default function ServerProxiesPage() {
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['dev.caloptreyx.reverseproxy', 'server', server.uuid, 'proxies'],
     queryFn: () => getServerProxies(server.uuid),
-    // poll while something is still in progress
+    // poll while something enabled is still in progress
     refetchInterval: (query) =>
-      query.state.data?.proxies.some((proxy) => proxy.status === 'issuing' || proxy.status === 'pending_dns')
+      query.state.data?.proxies.some(
+        (proxy) => proxy.enabled && (proxy.status === 'issuing' || proxy.status === 'pending_dns'),
+      )
         ? 5000
         : false,
   });

@@ -1,22 +1,29 @@
-import { ModalProps } from '@mantine/core';
-import { useEffect, useRef, useState } from 'react';
+import { faCopy, faMagnifyingGlass, faPlus } from '@fortawesome/free-solid-svg-icons';
+import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
+import { ModalProps, Paper } from '@mantine/core';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { httpErrorToHuman } from '@/api/axios.ts';
 import Button from '@/elements/buttons/Button.tsx';
 import { ServerCan } from '@/elements/Can.tsx';
+import Alert from '@/elements/feedback/Alert.tsx';
 import Select from '@/elements/input/Select.tsx';
 import TextArea from '@/elements/input/TextArea.tsx';
 import TextInput from '@/elements/input/TextInput.tsx';
 import Divider from '@/elements/layout/Divider.tsx';
+import Group from '@/elements/layout/Group.tsx';
 import SegmentedControl from '@/elements/layout/SegmentedControl.tsx';
 import Stack from '@/elements/layout/Stack.tsx';
 import FormModal from '@/elements/modals/FormModal.tsx';
 import { ModalFooter } from '@/elements/modals/Modal.tsx';
 import Code from '@/elements/typography/Code.tsx';
 import Text from '@/elements/typography/Text.tsx';
+import { handleCopyToClipboard } from '@/lib/clipboard/copy.ts';
 import { useToast } from '@/providers/ToastProvider.tsx';
 import { useTranslations } from '@/providers/TranslationProvider.tsx';
 import {
+  checkProxyDns,
   createProxy,
+  type DnsCheckResult,
   DOMAIN_REGEX,
   initialFlags,
   LABEL_REGEX,
@@ -27,11 +34,21 @@ import {
 } from '../../api.ts';
 import AllocationSelect from '../../components/AllocationSelect.tsx';
 import FlagSwitches from '../../components/FlagSwitches.tsx';
+import { COMMON_ALLOWED_DIRECTIVES, NGINX_PRESETS, validateNginxSnippet } from '../../nginx.ts';
 import { useExtTranslations } from '../../translations.ts';
 
 type Kind = 'custom' | 'managed';
 type Scheme = 'http' | 'https';
 type CertificateMode = 'letsencrypt' | 'custom' | 'http';
+
+const IPV4_REGEX = /^(\d{1,3}\.){3}\d{1,3}$/;
+
+const dnsRecordType = (target: string): string => {
+  const trimmed = target.trim().replace(/^\[|\]$/g, '');
+  if (IPV4_REGEX.test(trimmed)) return 'A';
+  if (trimmed.includes(':')) return 'AAAA';
+  return 'CNAME';
+};
 
 const pickFlags = (source: ProxyFlags): ProxyFlags => ({
   websockets: source.websockets,
@@ -90,6 +107,8 @@ export default function ProxyModal({
   const [certificateKey, setCertificateKey] = useState('');
   const [intermediate, setIntermediate] = useState('');
   const [advancedConfig, setAdvancedConfig] = useState('');
+  const [checkingDns, setCheckingDns] = useState(false);
+  const [dnsResult, setDnsResult] = useState<DnsCheckResult | null>(null);
 
   const initializedForRef = useRef<string | null>(null);
 
@@ -114,11 +133,26 @@ export default function ProxyModal({
     setCertificateKey('');
     setIntermediate('');
     setAdvancedConfig(proxy?.advancedConfig ?? '');
+    setDnsResult(null);
   }, [props.opened, proxy, options, initialAllocationUuid, defaultMode]);
 
   const normalizedDomain = domain.trim().toLowerCase().replace(/\.$/, '');
   const normalizedName = name.trim().toLowerCase();
   const managedDomain = options.managedDomains.find((entry) => entry.uuid === managedDomainUuid) ?? null;
+
+  const isCustomDomain = proxy ? !proxy.managedDomainUuid : kind === 'custom';
+  const checkableDomain = proxy
+    ? !proxy.managedDomainUuid
+      ? proxy.domain
+      : null
+    : DOMAIN_REGEX.test(normalizedDomain)
+      ? normalizedDomain
+      : null;
+
+  const nginxError = useMemo(
+    () => (options.allowCustomNginx ? validateNginxSnippet(advancedConfig) : null),
+    [options.allowCustomNginx, advancedConfig],
+  );
 
   // editing an existing custom-cert proxy may keep its certificate
   const keepsCertificate = proxy?.certificateMode === 'custom' && certificateMode === 'custom';
@@ -133,7 +167,26 @@ export default function ProxyModal({
       ? DOMAIN_REGEX.test(normalizedDomain)
       : !!managedDomain && LABEL_REGEX.test(normalizedName);
 
-  const canSubmit = !loading && domainValid && !!allocationUuid && !!certificateValid;
+  const canSubmit = !loading && domainValid && !!allocationUuid && !!certificateValid && !nginxError;
+
+  const doCheckDns = async () => {
+    if (!checkableDomain || checkingDns) return;
+    setCheckingDns(true);
+    try {
+      const result = await checkProxyDns(serverUuid, checkableDomain);
+      setDnsResult(result);
+    } catch (msg) {
+      setDnsResult(null);
+      addToast(httpErrorToHuman(msg), 'error');
+    }
+    setCheckingDns(false);
+  };
+
+  const applyPreset = (snippet: string) => {
+    const trimmed = advancedConfig.trim();
+    if (trimmed.includes(snippet)) return;
+    setAdvancedConfig(trimmed ? `${trimmed}\n${snippet}` : snippet);
+  };
 
   const doSubmit = async () => {
     if (!canSubmit) return;
@@ -222,9 +275,66 @@ export default function ProxyModal({
             }
             placeholder='play.example.com'
             value={domain}
-            onChange={(e) => setDomain(e.target.value)}
+            onChange={(e) => {
+              setDomain(e.target.value);
+              setDnsResult(null);
+            }}
             error={domain.length > 0 && !DOMAIN_REGEX.test(normalizedDomain)}
           />
+        )}
+
+        {isCustomDomain && (
+          <Paper withBorder p='sm' radius='sm'>
+            <Stack gap='xs'>
+              <Group justify='space-between' align='center' gap='xs'>
+                <Text size='sm' fw={600}>
+                  {tExt('pages.server.modal.dnsSetupTitle', {})}
+                </Text>
+                <Button
+                  type='button'
+                  size='compact-xs'
+                  variant='light'
+                  loading={checkingDns}
+                  disabled={!checkableDomain}
+                  leftSection={<FontAwesomeIcon icon={faMagnifyingGlass} />}
+                  onClick={doCheckDns}
+                >
+                  {tExt('pages.server.modal.dnsCheck', {})}
+                </Button>
+              </Group>
+
+              {options.dnsTarget && (
+                <Group gap='xs' align='center' wrap='wrap'>
+                  <Text size='xs' c='dimmed'>
+                    {tExt('pages.server.modal.dnsSetupRecord', { recordType: dnsRecordType(options.dnsTarget) })}
+                  </Text>
+                  <Code>{options.dnsTarget}</Code>
+                  <Button
+                    type='button'
+                    size='compact-xs'
+                    variant='subtle'
+                    leftSection={<FontAwesomeIcon icon={faCopy} />}
+                    onClick={handleCopyToClipboard(options.dnsTarget, addToast)}
+                  >
+                    {tExt('pages.server.modal.dnsCopyTarget', {})}
+                  </Button>
+                </Group>
+              )}
+
+              {dnsResult && (
+                <Alert color={dnsResult.matches ? 'green' : 'yellow'}>
+                  <Text size='xs'>{dnsResult.message}</Text>
+                  {!dnsResult.matches &&
+                    dnsResult.resolvedIps.length > 0 &&
+                    !dnsResult.message.includes(dnsResult.resolvedIps[0]) && (
+                      <Text size='xs' c='dimmed' mt={2}>
+                        {tExt('pages.server.modal.dnsResolvedIps', { ips: dnsResult.resolvedIps.join(', ') })}
+                      </Text>
+                    )}
+                </Alert>
+              )}
+            </Stack>
+          </Paper>
         )}
 
         {!proxy && kind === 'managed' && (
@@ -334,28 +444,62 @@ export default function ProxyModal({
         <FlagSwitches value={flags} onChange={setFlags} tls={certificateMode !== 'http'} />
 
         {options.allowCustomNginx && (
-          <div>
+          <Stack gap='xs'>
+            <div>
+              <Text size='xs' fw={500} c='dimmed' mb={4}>
+                {tExt('pages.server.modal.advancedPresets', {})}
+              </Text>
+              <Group gap='xs' wrap='wrap'>
+                {NGINX_PRESETS.map((preset) => (
+                  <Button
+                    key={preset.id}
+                    type='button'
+                    size='compact-xs'
+                    variant='light'
+                    leftSection={<FontAwesomeIcon icon={faPlus} />}
+                    onClick={() => applyPreset(preset.snippet)}
+                  >
+                    {tExt(`pages.server.modal.preset.${preset.id}`, {})}
+                  </Button>
+                ))}
+              </Group>
+            </div>
+
             <TextArea
               label={tExt('pages.server.modal.advancedConfig', {})}
               description={tExt('pages.server.modal.advancedConfigDescription', {})}
               placeholder='client_max_body_size 50m;'
               value={advancedConfig}
               onChange={(e) => setAdvancedConfig(e.target.value)}
+              error={nginxError ?? undefined}
               maxLength={4096}
               autosize
               minRows={2}
               maxRows={10}
               ff='monospace'
             />
-            <Text size='xs' c='dimmed' ta='right' mt={4}>
-              {advancedConfig.length} / 4096
-            </Text>
-          </div>
+            <Group justify='space-between' align='flex-start' gap='xs'>
+              {!nginxError && advancedConfig.trim() ? (
+                <Text size='xs' c='green'>
+                  {tExt('pages.server.modal.advancedValid', {})}
+                </Text>
+              ) : (
+                <Text size='xs' c='dimmed'>
+                  {tExt('pages.server.modal.advancedAllowedHint', {
+                    directives: COMMON_ALLOWED_DIRECTIVES.join(', '),
+                  })}
+                </Text>
+              )}
+              <Text size='xs' c='dimmed' style={{ whiteSpace: 'nowrap' }}>
+                {advancedConfig.length} / 4096
+              </Text>
+            </Group>
+          </Stack>
         )}
 
         <ModalFooter>
           <ServerCan action={proxy ? 'proxies.update' : 'proxies.create'}>
-            <Button type='submit' loading={loading} disabled={!domainValid || !allocationUuid || !certificateValid}>
+            <Button type='submit' loading={loading} disabled={!canSubmit}>
               {proxy ? tExt('pages.server.button.edit', {}) : tExt('pages.server.button.create', {})}
             </Button>
           </ServerCan>

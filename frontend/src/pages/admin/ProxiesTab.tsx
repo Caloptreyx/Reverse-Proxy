@@ -1,8 +1,10 @@
-import { faRotateRight, faSearch, faTrash } from '@fortawesome/free-solid-svg-icons';
+import { faCertificate, faPause, faPlay, faRotateRight, faSearch, faTrash } from '@fortawesome/free-solid-svg-icons';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import { Center } from '@mantine/core';
 import { useState } from 'react';
 import { httpErrorToHuman } from '@/api/axios.ts';
+import Button from '@/elements/buttons/Button.tsx';
+import { AdminCan } from '@/elements/Can.tsx';
 import Badge from '@/elements/data-display/Badge.tsx';
 import Table, { TableData, TableRow } from '@/elements/data-display/Table.tsx';
 import TableLink from '@/elements/data-display/TableLink.tsx';
@@ -21,10 +23,14 @@ import {
   type AdminProxy,
   deleteAdminProxy,
   getAdminProxies,
-  type ProxyStatus,
-  proxyStatusSchema,
+  type ProxyStatusFilter,
+  proxyStatusFilterSchema,
+  renewAdminProxy,
   retryAdminProxy,
+  retryAllFailedAdminProxies,
+  toggleAdminProxy,
 } from '../../api.ts';
+import CertificateCell from '../../components/CertificateCell.tsx';
 import StatusBadge from '../../components/StatusBadge.tsx';
 import { useExtTranslations } from '../../translations.ts';
 
@@ -33,8 +39,10 @@ export default function ProxiesTab() {
   const { addToast } = useToast();
   const canManage = useAdminCan('proxies.manage');
 
-  const [status, setStatus] = useState<ProxyStatus | null>(null);
+  const [status, setStatus] = useState<ProxyStatusFilter | null>(null);
   const [failing, setFailing] = useState(0);
+  const [warningDays, setWarningDays] = useState(14);
+  const [retryingAll, setRetryingAll] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<AdminProxy | null>(null);
 
   const { data, loading, error, search, setSearch, setPage, refetch } = useSearchablePaginatedTable({
@@ -43,6 +51,7 @@ export default function ProxiesTab() {
     fetcher: async (page, search) => {
       const result = await getAdminProxies(page, search, status);
       setFailing(result.failing);
+      setWarningDays(result.certificateWarningDays);
       return result.proxies;
     },
     refetchInterval: 15000,
@@ -52,6 +61,48 @@ export default function ProxiesTab() {
     try {
       await retryAdminProxy(proxyUuid);
       addToast(tExt('pages.server.toast.retrying', {}), 'success');
+      refetch();
+    } catch (msg) {
+      addToast(httpErrorToHuman(msg), 'error');
+    }
+  };
+
+  const doRetryAllFailed = async () => {
+    if (retryingAll) return;
+    setRetryingAll(true);
+    try {
+      const { retried } = await retryAllFailedAdminProxies();
+      addToast(
+        retried > 0
+          ? tExt('pages.admin.proxies.retriedAll', { count: retried })
+          : tExt('pages.admin.proxies.retriedNone', {}),
+        retried > 0 ? 'success' : 'warning',
+      );
+      refetch();
+    } catch (msg) {
+      addToast(httpErrorToHuman(msg), 'error');
+    }
+    setRetryingAll(false);
+  };
+
+  const doToggle = async (proxy: AdminProxy) => {
+    const nextEnabled = !proxy.enabled;
+    try {
+      const { warning } = await toggleAdminProxy(proxy.uuid, nextEnabled);
+      addToast(
+        warning ?? tExt(nextEnabled ? 'pages.server.toast.enabled' : 'pages.server.toast.disabled', {}),
+        warning ? 'warning' : 'success',
+      );
+      refetch();
+    } catch (msg) {
+      addToast(httpErrorToHuman(msg), 'error');
+    }
+  };
+
+  const doRenew = async (proxyUuid: string) => {
+    try {
+      await renewAdminProxy(proxyUuid);
+      addToast(tExt('pages.server.toast.renewing', {}), 'success');
       refetch();
     } catch (msg) {
       addToast(httpErrorToHuman(msg), 'error');
@@ -82,16 +133,34 @@ export default function ProxiesTab() {
         {deleteTarget ? tExt('pages.server.deleteModal.content', { domain: deleteTarget.domain }).md() : null}
       </ConfirmationModal>
 
-      <Group justify='space-between' mb='md'>
-        <Badge color={failing > 0 ? 'red' : 'green'} size='lg'>
-          {tExt('pages.admin.proxies.failing', { count: failing })}
-        </Badge>
+      <Group justify='space-between' mb='md' wrap='wrap'>
+        <Group gap='sm'>
+          <Badge color={failing > 0 ? 'red' : 'green'} size='lg'>
+            {tExt('pages.admin.proxies.failing', { count: failing })}
+          </Badge>
+          {failing > 0 && (
+            <AdminCan action='proxies.manage'>
+              <Button
+                size='xs'
+                variant='light'
+                loading={retryingAll}
+                leftSection={<FontAwesomeIcon icon={faRotateRight} />}
+                onClick={doRetryAllFailed}
+              >
+                {tExt('pages.admin.proxies.retryAllFailed', {})}
+              </Button>
+            </AdminCan>
+          )}
+        </Group>
         <Group>
           <Select
             placeholder={tExt('pages.admin.proxies.allStatuses', {})}
-            data={proxyStatusSchema.options.map((value) => ({ value, label: tExt(`status.${value}`, {}) }))}
+            data={proxyStatusFilterSchema.options.map((value) => ({ value, label: tExt(`status.${value}`, {}) }))}
             value={status}
-            onChange={(value) => setStatus(value as ProxyStatus | null)}
+            onChange={(value) => {
+              setStatus((value as ProxyStatusFilter | null) ?? null);
+              setPage(1);
+            }}
             clearable
             w={200}
           />
@@ -135,7 +204,27 @@ export default function ProxiesTab() {
                 label: tExt('pages.server.button.retry', {}),
                 onClick: () => doRetry(proxy.uuid),
                 color: 'gray',
-                canAccess: canManage && (proxy.status === 'failed' || proxy.status === 'pending_dns'),
+                canAccess: canManage && proxy.enabled && (proxy.status === 'failed' || proxy.status === 'pending_dns'),
+              },
+              {
+                type: 'action',
+                icon: faCertificate,
+                label: tExt('pages.server.button.renew', {}),
+                onClick: () => doRenew(proxy.uuid),
+                color: 'gray',
+                canAccess:
+                  canManage &&
+                  proxy.enabled &&
+                  proxy.certificateMode === 'letsencrypt' &&
+                  proxy.certificateExpires !== null,
+              },
+              {
+                type: 'action',
+                icon: proxy.enabled ? faPause : faPlay,
+                label: tExt(proxy.enabled ? 'pages.server.button.disable' : 'pages.server.button.enable', {}),
+                onClick: () => doToggle(proxy),
+                color: 'gray',
+                canAccess: canManage,
               },
               {
                 type: 'action',
@@ -176,14 +265,7 @@ export default function ProxiesTab() {
                   <StatusBadge proxy={proxy} />
                 </TableData>
                 <TableData>
-                  {tExt(`pages.server.certificate.${proxy.certificateMode}`, {})}
-                  {proxy.certificateExpires && (
-                    <Text size='xs' c='dimmed'>
-                      {tExt('pages.server.certificate.expires', {
-                        date: proxy.certificateExpires.toLocaleDateString(),
-                      })}
-                    </Text>
-                  )}
+                  <CertificateCell proxy={proxy} warningDays={warningDays} />
                 </TableData>
                 <TableData>
                   <FormattedTimestamp timestamp={proxy.created} />
